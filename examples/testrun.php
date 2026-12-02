@@ -79,6 +79,7 @@ try {
     $setupPdo->exec("CREATE DATABASE IF NOT EXISTS `" . DB_NAME . "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
     $setupPdo->exec("USE `" . DB_NAME . "`");
 
+    $setupPdo->exec("DROP TABLE IF EXISTS `" . DB_PREFIX . "types`");
     $setupPdo->exec("DROP TABLE IF EXISTS `" . DB_PREFIX . "order_items`");
     $setupPdo->exec("DROP TABLE IF EXISTS `" . DB_PREFIX . "orders`");
     $setupPdo->exec("DROP TABLE IF EXISTS `" . DB_PREFIX . "users`");
@@ -629,6 +630,626 @@ if (!$setupError) {
         );
 
         return $withGroup > $withoutGroup;
+    });
+
+    // ============================================================
+    // == 1.5.0: DATENTYPABHÄNGIGE NORMALISIERUNG & IP ==
+    // ============================================================
+    // Jeder Wert wird nicht nur als SQL geprüft, sondern tatsächlich in MariaDB
+    // gespeichert und wieder ausgelesen.
+
+    $rawPdo = new \PDO(
+        "mysql:host=" . DB_HOST . ";port=" . DB_PORT . ";dbname=" . DB_NAME . ";charset=" . DB_CHARSET,
+        DB_USER,
+        DB_PASS,
+        [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+    );
+    $T = DB_PREFIX . 'types';
+    $rawPdo->exec("DROP TABLE IF EXISTS `{$T}`");
+    $rawPdo->exec("
+        CREATE TABLE `{$T}` (
+            `id`         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            `k`          VARCHAR(40) NULL UNIQUE,
+            `v_char`     CHAR(40) NULL,
+            `v_varchar`  VARCHAR(255) NULL,
+            `v_text`     MEDIUMTEXT NULL,
+            `v_json`     JSON NULL,
+            `v_varbin`   VARBINARY(255) NULL,
+            `v_blob`     BLOB NULL,
+            `v_enum`     ENUM('1.234','19,90','a') NULL,
+            `v_set`      SET('1.234','x') NULL,
+            `v_date`     DATE NULL,
+            `v_dec`      DECIMAL(10,2) NULL,
+            `v_dec_hp`   DECIMAL(30,10) NULL,
+            `v_num`      NUMERIC(12,3) NULL,
+            `v_float`    FLOAT NULL,
+            `v_double`   DOUBLE NULL,
+            `v_int`      INT NULL,
+            `v_bigint`   BIGINT NULL,
+            `v_bool`     TINYINT(1) NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    ");
+    $hasInet = true;
+    try {
+        $rawPdo->exec("ALTER TABLE `{$T}` ADD `v_inet4` INET4 NULL, ADD `v_inet6` INET6 NULL");
+    } catch (\Throwable) {
+        $hasInet = false; // MariaDB < 10.10 bzw. MySQL
+    }
+    $db->clearColumnCache();
+    $db->rawQuery("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'");
+
+    $STRINGS = [
+        '178.248.243.197', '192.168.100.200', '127.0.0.1', '2001:db8::1', '::1', '::ffff:192.168.1.1',
+        '256.168.1.1', '1.4.0', '00123456', '123.456.789', '19,90', '1.234,56', '-1.234,56', '1.234', '19.90', '',
+    ];
+    $STRING_COLS = ['v_char', 'v_varchar', 'v_text', 'v_varbin', 'v_blob'];
+    $readBack = static function (string $k, string $col) use ($rawPdo, $T) {
+        $st = $rawPdo->prepare("SELECT `{$col}` FROM `{$T}` WHERE k = ?");
+        $st->execute([$k]);
+        return $st->fetchColumn();
+    };
+
+    section('1.5.0 – decimal()');
+
+    test('decimal(): deutsche und englische Schreibweise', function () use ($db) {
+        $cases = [
+            '19,90' => '19.90', '1.234,56' => '1234.56', '-1.234,56' => '-1234.56', '19.90' => '19.90',
+            '1.234' => '1.234', '1,234.56' => '1234.56', '1.234.567' => '1234567', '123.456.789' => '123456789',
+            '1,234,567' => '1234567', '00123456' => '00123456', '+5' => '5', ' 1 234,50 ' => '1234.50',
+            "1\u{00A0}234,50" => '1234.50', '-0,5' => '-0.5', '1.234.567,89' => '1234567.89',
+        ];
+        foreach ($cases as $in => $exp) {
+            $got = $db->decimal((string)$in);
+            if ($got !== $exp) return "decimal('$in') = " . var_export($got, true) . ", erwartet $exp";
+        }
+        return $db->decimal(19.9) === '19.9' && $db->decimal(5) === '5' && $db->decimal(null) === null
+            && $db->decimal(0.1) === '0.1' && $db->decimal(1.0E-5) === '0.00001';
+    });
+
+    test('decimal(): mehrdeutige/ungültige Werte → Exception', function () use ($db) {
+        foreach (['1.4.0', '256.168.1.1', '1.23,4', '1,2.3', '', 'abc', '1e5', '--1', '1,', ',5', '12.3456.789', '1.234,567.8'] as $in) {
+            try {
+                $db->decimal($in);
+                return "keine Exception für '$in'";
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        return true;
+    });
+
+    section('1.5.0 – ip(), whereIP()');
+
+    test('ip(): gültige Adressen unverändert', function () use ($db) {
+        foreach (['178.248.243.197', '192.168.100.200', '127.0.0.1', '2001:db8::1', '::1', '::ffff:192.168.1.1', '10.0.0.1', 'fe80::1'] as $ip) {
+            if ($db->ip($ip) !== $ip) return "ip('$ip') verändert";
+        }
+        return true;
+    });
+
+    test('ip(): ungültige Adressen → Exception', function () use ($db) {
+        foreach (['256.168.1.1', '1.4.0', '192.168.1.0/24', '', ' 127.0.0.1', '1.2.3', 'localhost', '::gg'] as $ip) {
+            try {
+                $db->ip($ip);
+                return "keine Exception für '$ip'";
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        return true;
+    });
+
+    section('1.5.0 – Strings bleiben unverändert (insert/update/insertBulk/onDuplicate/rawQuery)');
+
+    test('insert(): Stringspalten speichern jeden Wert unverändert', function () use ($db, $STRINGS, $STRING_COLS, $readBack) {
+        foreach ($STRINGS as $i => $v) {
+            $row = ['k' => "ins$i"];
+            foreach ($STRING_COLS as $c) $row[$c] = $v;
+            $row['v_json'] = json_encode($v);
+            $db->insert('types', $row);
+            foreach ($STRING_COLS as $c) {
+                $got = rtrim((string)$readBack("ins$i", $c), ' ');
+                if ($c !== 'v_char' && $got !== $v) return "$c: '$v' → '$got'";
+                if ($c === 'v_char' && $got !== rtrim($v, ' ')) return "$c: '$v' → '$got'";
+            }
+            if (json_decode((string)$readBack("ins$i", 'v_json'), true) !== $v) return "v_json: $v";
+        }
+        return true;
+    });
+
+    test('update(): Stringspalten unverändert (auch per WHERE gefunden)', function () use ($db, $STRINGS, $readBack) {
+        foreach ($STRINGS as $i => $v) {
+            $db->where('k', "ins$i")->update('types', ['v_varchar' => $v, 'v_text' => $v]);
+            if ($readBack("ins$i", 'v_varchar') !== $v || $readBack("ins$i", 'v_text') !== $v) return "update '$v'";
+            if ($v !== '') {
+                $row = $db->where('v_varchar', $v)->getOne('types', 'k');
+                if (($row['k'] ?? null) !== "ins$i") return "where('v_varchar', '$v') findet die Zeile nicht";
+            }
+        }
+        return true;
+    });
+
+    test('insertBulk(): Strings unverändert, Dezimal normalisiert', function () use ($db, $STRINGS, $readBack) {
+        $rows = [];
+        foreach ($STRINGS as $i => $v) {
+            $rows[] = ['k' => "bulk$i", 'v_varchar' => $v, 'v_dec' => '1.234,56'];
+        }
+        $db->insertBulk('types', $rows);
+        foreach ($STRINGS as $i => $v) {
+            if ($readBack("bulk$i", 'v_varchar') !== $v) return "bulk varchar '$v'";
+            if ($readBack("bulk$i", 'v_dec') !== '1234.56') return "bulk v_dec " . $readBack("bulk$i", 'v_dec');
+        }
+        return true;
+    });
+
+    test('insertBulk(): höchstens eine Spaltentyp-Abfrage je Tabelle', function () use ($db, $rawPdo) {
+        $db->clearColumnCache();
+        $before = (int)$db->rawQuery("SHOW SESSION STATUS LIKE 'Com_show_fields'")[0]['Value'];
+        $rows = [];
+        for ($i = 0; $i < 200; $i++) $rows[] = ['k' => "perf$i", 'v_dec' => '19,90', 'v_varchar' => '1.234'];
+        $db->insertBulk('types', $rows);
+        $after = (int)$db->rawQuery("SHOW SESSION STATUS LIKE 'Com_show_fields'")[0]['Value'];
+        $db->rawQuery("DELETE FROM `" . DB_PREFIX . "types` WHERE k LIKE 'perf%'");
+        return ($after - $before) <= 1 ?: "DESCRIBE-Aufrufe: " . ($after - $before);
+    });
+
+    test('Column types: at most one DESCRIBE per table and instance', function () use ($db) {
+        $count = fn() => (int)$db->rawQuery("SHOW SESSION STATUS LIKE 'Com_show_fields'")[0]['Value'];
+        $db->clearColumnCache();
+        $b0 = $count();
+        $db->where('v_varchar', '2001:db8::1')->where('v_int', '00123456')->where('k', 'canon')->get('types');
+        $db->insert('types', ['k' => 'canon', 'v_varchar' => 'example.com', 'v_int' => 5]);
+        $db->where('v_varchar', '178.248.243.197')->where('v_dec', '19.90')->get('types');
+        $db->where('k', 'canon')->update('types', ['v_dec' => '1.234,56', 'v_varchar' => '1.234']);
+        $db->where('v_dec', ['1,00', '2,00'], 'BETWEEN')->get('types');
+        $b1 = $count();
+        return ($b1 - $b0) === 1 ?: 'DESCRIBE calls: ' . ($b1 - $b0);
+    });
+
+    test('onDuplicate(): Strings unverändert, Dezimal normalisiert', function () use ($db, $readBack) {
+        $db->onDuplicate(['v_varchar', 'v_dec', 'v_text' => '192.168.100.200', 'v_num' => '1.234,5'])
+           ->insert('types', ['k' => 'dup', 'v_varchar' => '1.234', 'v_dec' => '19,90']);
+        $db->onDuplicate(['v_varchar', 'v_dec', 'v_text' => '192.168.100.200', 'v_num' => '1.234,5'])
+           ->insert('types', ['k' => 'dup', 'v_varchar' => '178.248.243.197', 'v_dec' => '1.234,56']);
+        return $readBack('dup', 'v_varchar') === '178.248.243.197'
+            && $readBack('dup', 'v_dec') === '1234.56'
+            && $readBack('dup', 'v_text') === '192.168.100.200'
+            && $readBack('dup', 'v_num') === '1234.500'
+            ?: 'varchar=' . $readBack('dup', 'v_varchar') . ' dec=' . $readBack('dup', 'v_dec') . ' text=' . $readBack('dup', 'v_text') . ' num=' . $readBack('dup', 'v_num');
+    });
+
+    test('rawQuery(): gebundene Strings unverändert', function () use ($db, $STRINGS, $readBack) {
+        foreach ($STRINGS as $i => $v) {
+            $db->rawQuery("INSERT INTO `" . DB_PREFIX . "types` (k, v_varchar, v_text) VALUES (?, ?, ?)", ["raw$i", $v, $v]);
+            $db->rawQuery("UPDATE `" . DB_PREFIX . "types` SET v_char = :v WHERE k = :k", ['v' => $v, 'k' => "raw$i"]);
+        }
+        foreach ($STRINGS as $i => $v) {
+            if ($readBack("raw$i", 'v_varchar') !== $v || $readBack("raw$i", 'v_text') !== $v || $readBack("raw$i", 'v_char') !== $v) return "raw '$v' → " . $readBack("raw$i", 'v_varchar');
+        }
+        return true;
+    });
+
+    test('rawQuery(): kein Komfort – "19,90" in DECIMAL scheitert, decimal() funktioniert', function () use ($db, $readBack) {
+        try {
+            $db->rawQuery("UPDATE `" . DB_PREFIX . "types` SET v_dec = ? WHERE k = 'raw0'", ['19,90']);
+            return 'keine Exception (Wert: ' . $readBack('raw0', 'v_dec') . ')';
+        } catch (\PDOException) {
+        }
+        $db->rawQuery("UPDATE `" . DB_PREFIX . "types` SET v_dec = ? WHERE k = 'raw0'", [$db->decimal('19,90')]);
+        return $readBack('raw0', 'v_dec') === '19.90';
+    });
+
+    test('ENUM/SET/DATE/Binär: unverändert', function () use ($db, $readBack) {
+        $bin = "\x00\xff1.234,56\x00" . random_bytes(16);
+        $db->insert('types', ['k' => 'misc', 'v_enum' => '1.234', 'v_set' => '1.234,x', 'v_date' => '2026-12-02', 'v_varbin' => $bin, 'v_blob' => $bin]);
+        $db->where('k', 'misc')->update('types', ['v_enum' => '19,90']);
+        return $readBack('misc', 'v_enum') === '19,90' && $readBack('misc', 'v_set') === '1.234,x'
+            && $readBack('misc', 'v_date') === '2026-12-02' && $readBack('misc', 'v_varbin') === $bin && $readBack('misc', 'v_blob') === $bin;
+    });
+
+    test('NULL, leere Strings, Boolean', function () use ($db, $readBack) {
+        $db->insert('types', ['k' => 'nul', 'v_varchar' => null, 'v_dec' => null, 'v_text' => '', 'v_bool' => true]);
+        $ok1 = $readBack('nul', 'v_varchar') === null && $readBack('nul', 'v_dec') === null && $readBack('nul', 'v_text') === ''
+            && (string)$readBack('nul', 'v_bool') === '1';
+        $db->where('k', 'nul')->update('types', ['v_bool' => false, 'v_varchar' => '']);
+        $ok2 = (string)$readBack('nul', 'v_bool') === '0' && $readBack('nul', 'v_varchar') === '';
+        $f = $db->whereBool('v_bool', false)->where('k', 'nul')->getOne('types', 'k');
+        return $ok1 && $ok2 && ($f['k'] ?? '') === 'nul';
+    });
+
+    section('1.5.0 – Dezimal- und Ganzzahlspalten');
+
+    test('DECIMAL/NUMERIC/FLOAT/DOUBLE: deutsche Schreibweise per insert()', function () use ($db, $readBack) {
+        $db->insert('types', ['k' => 'dec1', 'v_dec' => '19,90', 'v_num' => '-1.234,56', 'v_float' => '19,5', 'v_double' => '1.234,5678']);
+        return $readBack('dec1', 'v_dec') === '19.90' && $readBack('dec1', 'v_num') === '-1234.560'
+            && (float)$readBack('dec1', 'v_float') === 19.5 && (float)$readBack('dec1', 'v_double') === 1234.5678
+            ?: 'dec=' . $readBack('dec1', 'v_dec') . ' num=' . $readBack('dec1', 'v_num');
+    });
+
+    test('DECIMAL: "1.234" ist 1,234 (Dezimalpunkt), "19.90" bleibt', function () use ($db, $readBack) {
+        $db->insert('types', ['k' => 'dec2', 'v_dec' => '1.234', 'v_num' => '1.234', 'v_dec_hp' => '19.90']);
+        return $readBack('dec2', 'v_dec') === '1.23' && $readBack('dec2', 'v_num') === '1.234' && $readBack('dec2', 'v_dec_hp') === '19.9000000000'
+            ?: 'dec=' . $readBack('dec2', 'v_dec') . ' num=' . $readBack('dec2', 'v_num');
+    });
+
+    test('DECIMAL(30,10): hohe Genauigkeit ohne Float-Verlust', function () use ($db, $readBack) {
+        $db->insert('types', ['k' => 'hp', 'v_dec_hp' => '12.345.678.901.234.567.890,1234567891']);
+        $ok1 = $readBack('hp', 'v_dec_hp') === '12345678901234567890.1234567891';
+        $db->where('k', 'hp')->update('types', ['v_dec_hp' => '-98765432109876543210,98765432105']);
+        $ok2 = $readBack('hp', 'v_dec_hp') === '-98765432109876543210.9876543211';
+        return ($ok1 && $ok2) ?: 'Wert: ' . $readBack('hp', 'v_dec_hp');
+    });
+
+    test('DECIMAL: update() + where() mit deutscher Schreibweise', function () use ($db, $readBack) {
+        $db->where('k', 'dec1')->update('types', ['v_dec' => '1.234,56']);
+        $a = $db->where('v_dec', '1.234,56')->where('k', 'dec1')->getOne('types', 'k');
+        $b = $db->where('v_dec', ['1.234,56', '0,01'], 'IN')->where('k', 'dec1')->getOne('types', 'k');
+        $c = $db->where('v_dec', ['1.000,00', '2.000,00'], 'BETWEEN')->where('k', 'dec1')->getOne('types', 'k');
+        $d = $db->where('t.v_dec', '1.234,56')->where('t.k', 'dec1')->getOne('types t', 'k');
+        return $readBack('dec1', 'v_dec') === '1234.56' && ($a['k'] ?? '') === 'dec1' && ($b['k'] ?? '') === 'dec1'
+            && ($c['k'] ?? '') === 'dec1' && ($d['k'] ?? '') === 'dec1';
+    });
+
+    test('Gleicher Wert, unterschiedliche Spaltentypen', function () use ($db, $readBack) {
+        $db->insert('types', ['k' => 'same', 'v_varchar' => '1.234,56', 'v_text' => '1.234,56', 'v_dec' => '1.234,56', 'v_double' => '1.234,56', 'v_json' => json_encode('1.234,56')]);
+        return $readBack('same', 'v_varchar') === '1.234,56' && $readBack('same', 'v_text') === '1.234,56'
+            && $readBack('same', 'v_dec') === '1234.56' && (float)$readBack('same', 'v_double') === 1234.56
+            && json_decode((string)$readBack('same', 'v_json')) === '1.234,56';
+    });
+
+    test('INT: gültige Ganzzahlen, "00123456" und PHP-int', function () use ($db, $readBack) {
+        $db->insert('types', ['k' => 'int1', 'v_int' => '00123456', 'v_bigint' => '-9223372036854775808']);
+        $db->where('k', 'int1')->update('types', ['v_int' => 42]);
+        return (string)$readBack('int1', 'v_int') === '42' && (string)$readBack('int1', 'v_bigint') === '-9223372036854775808';
+    });
+
+    test('INT: "19,90" / "1.234" werden nicht still abgeschnitten (Strict-Mode → Fehler)', function () use ($db, $readBack) {
+        $db->insert('types', ['k' => 'int2', 'v_int' => 7]);
+        foreach (['19,90', '1.234', '1.234,56'] as $v) {
+            try {
+                $db->where('k', 'int2')->update('types', ['v_int' => $v]);
+                return "keine Exception für '$v' (Wert: " . $readBack('int2', 'v_int') . ')';
+            } catch (\InvalidArgumentException) {
+            }
+            try {
+                $db->where('v_int', $v)->get('types');
+                return "WHERE: keine Exception für '$v'";
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        $rows = $db->where('v_int', '7')->where('k', 'int2')->get('types', null, 'k');
+        return (string)$readBack('int2', 'v_int') === '7' && count($rows) === 1;
+    });
+
+    test('DECIMAL: ungültiger Wert wird nicht zu 0.00 verfälscht', function () use ($db, $readBack) {
+        try {
+            $db->insert('types', ['k' => 'bad', 'v_dec' => '1.4.0']);
+            return 'keine Exception, Wert: ' . var_export($readBack('bad', 'v_dec'), true);
+        } catch (\InvalidArgumentException) {
+            return $readBack('bad', 'v_dec') === false;
+        }
+    });
+
+    test('decimal(): explicit formats DE / EN', function () use ($db) {
+        $D = \decMuc\PDOdb\PDOdb::class;
+        $ok = [
+            ['1.234', $D::DECIMAL_DE, '1234'], ['1.234,56', $D::DECIMAL_DE, '1234.56'], ['19,90', $D::DECIMAL_DE, '19.90'],
+            ['1.234.567', $D::DECIMAL_DE, '1234567'], ['-0,5', $D::DECIMAL_DE, '-0.5'], ['1234', $D::DECIMAL_DE, '1234'],
+            ['1,234', $D::DECIMAL_EN, '1234'], ['1,234.56', $D::DECIMAL_EN, '1234.56'], ['19.90', $D::DECIMAL_EN, '19.90'],
+            ['1.234', $D::DECIMAL_AUTO, '1.234'], ['1.234', 'auto', '1.234'],
+        ];
+        foreach ($ok as [$in, $f, $exp]) {
+            $got = $db->decimal($in, $f);
+            if ($got !== $exp) return "decimal('$in', '$f') = " . var_export($got, true) . ", erwartet $exp";
+        }
+        foreach ([['1,234.56', $D::DECIMAL_DE], ['1.23', $D::DECIMAL_DE], ['1.234,56', $D::DECIMAL_EN], ['1,23', $D::DECIMAL_EN], ['19,9,0', $D::DECIMAL_DE], ['1', 'xx']] as [$in, $f]) {
+            try {
+                $db->decimal($in, $f);
+                return "keine Exception für '$in' ($f)";
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        return true;
+    });
+
+    section('1.5.0 – Validation independent of SQL mode (non-strict)');
+
+    test('Non-strict mode: invalid numbers are rejected by PDOdb, nothing is stored', function () use ($db, $readBack) {
+        $db->rawQuery("SET SESSION sql_mode = ''");
+        try {
+            $cases = [
+                ['v_int', 'abc'], ['v_int', '12abc'], ['v_int', ''], ['v_int', '19,90'], ['v_int', '1.234'],
+                ['v_bigint', '1e3x'], ['v_dec', 'abc'], ['v_dec', ''], ['v_dec', '1.4.0'], ['v_dec', '12,3,4'],
+                ['v_double', 'x1'], ['v_num', '1.23,4'],
+            ];
+            foreach ($cases as $n => [$col, $v]) {
+                foreach (['insert', 'update', 'bulk'] as $path) {
+                    try {
+                        if ($path === 'insert') $db->insert('types', ['k' => "ns$n", $col => $v]);
+                        if ($path === 'update') $db->where('k', 'int2')->update('types', [$col => $v]);
+                        if ($path === 'bulk')   $db->insertBulk('types', [['k' => "nsb$n", $col => $v]]);
+                        return "$path: keine Exception für $col = '$v'";
+                    } catch (\InvalidArgumentException) {
+                    }
+                }
+                if ($readBack("ns$n", $col) !== false || $readBack("nsb$n", $col) !== false) return "gespeichert: $col '$v'";
+            }
+            // gültige Werte funktionieren auch ohne Strict-Mode
+            $db->insert('types', ['k' => 'nsok', 'v_int' => ' 42 ', 'v_dec' => '1e2', 'v_num' => '1.234,5']);
+            return (string)$readBack('nsok', 'v_int') === '42' && $readBack('nsok', 'v_dec') === '100.00' && $readBack('nsok', 'v_num') === '1234.500';
+        } finally {
+            $db->rawQuery("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'");
+        }
+    });
+
+    test('WHERE: invalid integers rejected, empty string stays a valid comparison value', function () use ($db) {
+        foreach (['abc', '12abc', '19,90'] as $v) {
+            try {
+                $db->where('v_int', $v)->get('types');
+                return "keine Exception für WHERE v_int = '$v'";
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        $db->where('v_int', '')->get('types');
+        $db->where('v_varchar', 'abc')->whereLike('v_int', '4', 'right')->get('types');
+        return true;
+    });
+
+    section('1.5.0 – IP-Adressen');
+
+    test('whereIP()/orWhereIP() auf VARCHAR', function () use ($db) {
+        $db->insert('types', ['k' => 'ip4', 'v_varchar' => $db->ip('178.248.243.197')]);
+        $db->insert('types', ['k' => 'ip6', 'v_varchar' => $db->ip('2001:db8::1')]);
+        $a = $db->whereIP('v_varchar', '178.248.243.197')->get('types', null, 'k');
+        $b = $db->whereIP('v_varchar', '10.0.0.1')->orWhereIP('v_varchar', '2001:db8::1')->get('types', null, 'k');
+        $c = $db->whereIP('v_varchar', ['178.248.243.197', '2001:db8::1'], 'IN')->whereLike('k', 'ip', 'right')->get('types', null, 'k');
+        return in_array('ip4', array_column($a, 'k'), true) && in_array('ip6', array_column($b, 'k'), true)
+            && !in_array('ip4', array_column($b, 'k'), true) && count($c) === 2;
+    });
+
+    test('whereIP(): ungültige Adresse / falscher Operator → Exception', function () use ($db) {
+        foreach ([['256.168.1.1', '='], ['1.4.0', '='], [['1.1.1.1'], '='], ['1.1.1.1', 'IN']] as [$ip, $op]) {
+            try {
+                $db->whereIP('v_varchar', $ip, $op);
+                return 'keine Exception für ' . json_encode($ip) . " $op";
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        return true;
+    });
+
+    test('INET4/INET6 (MariaDB ≥ 10.10)', function () use ($db, $readBack, $hasInet) {
+        if (!$hasInet) return true;
+        $db->insert('types', ['k' => 'inet', 'v_inet4' => $db->ip('192.168.100.200'), 'v_inet6' => $db->ip('::ffff:192.168.1.1')]);
+        $db->insert('types', ['k' => 'inet2', 'v_inet4' => '127.0.0.1', 'v_inet6' => '2001:db8::1']);
+        $a = $db->whereIP('v_inet4', '192.168.100.200')->getOne('types', 'k');
+        $b = $db->whereIP('v_inet6', '2001:db8::1')->getOne('types', 'k');
+        return $readBack('inet', 'v_inet4') === '192.168.100.200' && $readBack('inet', 'v_inet6') === '::ffff:192.168.1.1'
+            && ($a['k'] ?? '') === 'inet' && ($b['k'] ?? '') === 'inet2';
+    });
+
+    section('1.5.0 – Sonderfälle');
+
+    test('Subquery mit Dezimal-WHERE bleibt intakt', function () use ($db) {
+        $sub = $db->subQuery();
+        $sub->where('v_dec', '1.234,56')->get(DB_PREFIX . 'types', null, 'k');
+        $rows = $db->where('k', $sub, 'IN')->get('types', null, 'k');
+        return count($rows) >= 1 && in_array('dec1', array_column($rows, 'k'), true);
+    });
+
+    test('JOIN-Bedingung (joinWhere) mit deutscher Schreibweise', function () use ($db) {
+        $rows = $db->join('types t2', 't2.k = t.k', 'INNER')
+                   ->joinWhere('types t2', 't2.v_dec', '1.234,56')
+                   ->get('types t', null, 't.k');
+        return in_array('dec1', array_column($rows, 'k'), true);
+    });
+
+    section('1.5.0 – Subqueries and table prefix');
+
+    $cnt = fn(string $sql) => (int)$db->rawQueryValue($sql . ' LIMIT 1');
+
+    test('Subquery: prefix applied to unprefixed table name', function () use ($db, $cnt) {
+        $exp = $cnt("SELECT COUNT(*) FROM " . DB_PREFIX . "orders WHERE user_id IN (SELECT id FROM " . DB_PREFIX . "users WHERE active = 1)");
+        $sub = $db->subQuery();
+        $sub->where('active', 1)->get('users', null, 'id');
+        $rows = $db->where('user_id', $sub, 'IN')->get('orders', null, 'id');
+        return (count($rows) === $exp && str_contains($db->getLastQuery(), 'FROM ' . DB_PREFIX . 'users')) ?: $db->getLastQuery();
+    });
+
+    test('Subquery: already prefixed name is not prefixed twice', function () use ($db, $cnt) {
+        $exp = $cnt("SELECT COUNT(*) FROM " . DB_PREFIX . "orders WHERE user_id IN (SELECT id FROM " . DB_PREFIX . "users WHERE active = 1)");
+        $sub = $db->subQuery();
+        $sub->where('active', 1)->get(DB_PREFIX . 'users', null, 'id');
+        $rows = $db->where('user_id', $sub, 'IN')->get('orders', null, 'id');
+        return (count($rows) === $exp && !str_contains($db->getLastQuery(), DB_PREFIX . DB_PREFIX)) ?: $db->getLastQuery();
+    });
+
+    test('Subquery: table alias and qualified column', function () use ($db, $cnt) {
+        $exp = $cnt("SELECT COUNT(*) FROM " . DB_PREFIX . "orders o WHERE o.user_id IN (SELECT u.id FROM " . DB_PREFIX . "users u WHERE u.role = 'editor')");
+        $sub = $db->subQuery();
+        $sub->where('u.role', 'editor')->get('users u', null, 'u.id');
+        $rows = $db->where('o.user_id', $sub, 'IN')->get('orders o', null, 'o.id');
+        return (count($rows) === $exp && str_contains($db->getLastQuery(), DB_PREFIX . 'users u')) ?: $db->getLastQuery();
+    });
+
+    test('Nested subqueries (2 levels) with prefix', function () use ($db, $cnt) {
+        $exp = $cnt("SELECT COUNT(*) FROM " . DB_PREFIX . "orders WHERE user_id IN (SELECT id FROM " . DB_PREFIX . "users WHERE id IN (SELECT user_id FROM " . DB_PREFIX . "orders WHERE status = 'shipped'))");
+        $inner = $db->subQuery();
+        $inner->where('status', 'shipped')->get('orders', null, 'user_id');
+        $outer = $db->subQuery();
+        $outer->where('id', $inner, 'IN')->get('users', null, 'id');
+        $rows = $db->where('user_id', $outer, 'IN')->get('orders', null, 'id');
+        $q = $db->getLastQuery();
+        return ($exp > 0 && count($rows) === $exp && substr_count($q, DB_PREFIX . 'orders') === 2 && !str_contains($q, DB_PREFIX . DB_PREFIX)) ?: $q;
+    });
+
+    test('Nested subquery: column types via parent (decimal normalization)', function () use ($db, $cnt) {
+        $exp = $cnt("SELECT COUNT(*) FROM " . DB_PREFIX . "users WHERE id IN (SELECT id FROM " . DB_PREFIX . "users WHERE id IN (SELECT user_id FROM " . DB_PREFIX . "orders WHERE total < 1000.00 AND total > 100.00))");
+        $inner = $db->subQuery();
+        $inner->where('total', '1.000,00', '<')->where('total', '100,00', '>')->get('orders', null, 'user_id');
+        $outer = $db->subQuery();
+        $outer->where('id', $inner, 'IN')->get('users', null, 'id');
+        $rows = $db->where('id', $outer, 'IN')->get('users', null, 'name');
+        return ($exp > 0 && count($rows) === $exp && str_contains($db->getLastQuery(), "'1000.00'")) ?: $db->getLastQuery();
+    });
+
+    test('Subquery as JOIN table', function () use ($db, $cnt) {
+        $exp = $cnt("SELECT COUNT(*) FROM " . DB_PREFIX . "users u INNER JOIN (SELECT user_id FROM " . DB_PREFIX . "orders WHERE status = 'pending') s ON s.user_id = u.id");
+        $sub = $db->subQuery('s');
+        $sub->where('status', 'pending')->get('orders', null, 'user_id');
+        $rows = $db->join($sub, 's.user_id = u.id', 'INNER')->get('users u', null, 'u.name');
+        return (count($rows) === $exp && str_contains($db->getLastQuery(), DB_PREFIX . 'orders')) ?: $db->getLastQuery();
+    });
+
+    section('1.5.0 – No rounding in comparisons (scale only on write)');
+
+    $T2 = DB_PREFIX . 'types';
+    $rawPdo->exec("DELETE FROM `{$T2}` WHERE k LIKE 'cmp%'");
+    $rawPdo->exec("INSERT INTO `{$T2}` (k, v_dec) VALUES ('cmpA', 19.99), ('cmpB', 20.00)");
+    $keys = static function (array $rows): string {
+        $k = array_column($rows, 'k');
+        sort($k);
+        return implode(',', $k);
+    };
+
+    test('WHERE =: "19,999" does not match 20.00 on DECIMAL(10,2)', function () use ($db, $keys) {
+        $r = $db->where('v_dec', '19,999')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        return $keys($r) === '' ?: 'matched: ' . $keys($r) . ' | ' . $db->getLastQuery();
+    });
+
+    test('WHERE <= / > : boundary "19,999" is not shifted', function () use ($db, $keys) {
+        $a = $db->where('v_dec', '19,999', '<=')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        $b = $db->where('v_dec', '19,999', '>')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        $c = $db->where('v_dec', '19,999', '<')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        return ($keys($a) === 'cmpA' && $keys($b) === 'cmpB' && $keys($c) === 'cmpA')
+            ?: "<= {$keys($a)} | > {$keys($b)} | < {$keys($c)}";
+    });
+
+    test('BETWEEN / NOT BETWEEN: bounds keep their value', function () use ($db, $keys) {
+        $a = $db->where('v_dec', ['19,991', '19,999'], 'BETWEEN')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        $b = $db->where('v_dec', ['19,991', '19,999'], 'NOT BETWEEN')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        return ($keys($a) === '' && $keys($b) === 'cmpA,cmpB') ?: "BETWEEN {$keys($a)} | NOT BETWEEN {$keys($b)}";
+    });
+
+    test('IN / NOT IN: values are not rounded', function () use ($db, $keys) {
+        $a = $db->where('v_dec', ['19,999', '19,994'], 'IN')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        $b = $db->where('v_dec', ['19,999', '19,994'], 'NOT IN')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        $c = $db->where('v_dec', ['1.999,0', '19,990'], 'IN')->where('k', 'cmp%', 'LIKE')->get('types', null, 'k');
+        return ($keys($a) === '' && $keys($b) === 'cmpA,cmpB' && $keys($c) === 'cmpA') ?: "IN {$keys($a)} | NOT IN {$keys($b)} | IN2 {$keys($c)}";
+    });
+
+    test('orWhere: "19,999" is not rounded', function () use ($db, $keys) {
+        $r = $db->where('k', 'none')->orWhere('v_dec', '19,999')->get('types', null, 'k');
+        return $keys($r) === '' ?: 'matched: ' . $keys($r);
+    });
+
+    test('Alias column (t.v_dec) and joinWhere: no rounding', function () use ($db, $keys) {
+        $a = $db->where('t.v_dec', '19,999', '>=')->where('t.k', 'cmp%', 'LIKE')->get('types t', null, 't.k');
+        $db->join('types t2', 't2.id = t.id', 'LEFT');
+        $db->joinWhere('types t2', 't2.v_dec', '19,999', '<=');
+        $b = $db->where('t.k', 'cmp%', 'LIKE')->where('t2.id', null, 'IS NOT')->get('types t', null, 't.k');
+        return ($keys($a) === 'cmpB' && $keys($b) === 'cmpA') ?: "alias {$keys($a)} | join {$keys($b)} | " . $db->getLastQuery();
+    });
+
+    test('Nested subqueries: no rounding in inner WHERE', function () use ($db, $keys) {
+        $inner = $db->subQuery();
+        $inner->where('v_dec', '19,999', '>')->where('k', 'cmp%', 'LIKE')->get('types', null, 'id');
+        $outer = $db->subQuery();
+        $outer->where('id', $inner, 'IN')->get('types', null, 'id');
+        $r = $db->where('id', $outer, 'IN')->get('types', null, 'k');
+        return ($keys($r) === 'cmpB' && str_contains($db->getLastQuery(), "'19.999'")) ?: $keys($r) . ' | ' . $db->getLastQuery();
+    });
+
+    test('HAVING: comparison value is not rounded', function () use ($db, $keys) {
+        // HAVING values are bound as given (no column-type normalization, no rounding);
+        // locale formats must be normalized explicitly with decimal()
+        $r = $db->where('k', 'cmp%', 'LIKE')->groupBy('v_dec')->having('v_dec', $db->decimal('19,999'), '>')->get('types', null, 'v_dec');
+        $s = $db->where('k', 'cmp%', 'LIKE')->groupBy('v_dec')->having('v_dec', '19.999', '<')->get('types', null, 'v_dec');
+        return (array_column($r, 'v_dec') === ['20.00'] && array_column($s, 'v_dec') === ['19.99'])
+            ?: json_encode([$r, $s]) . ' | ' . $db->getLastQuery();
+    });
+
+    test('Write path still rounds to column scale (insert/update/insertMulti/onDuplicate)', function () use ($db, $readBack) {
+        $db->insert('types', ['k' => 'cmpW1', 'v_dec' => '19,999', 'v_num' => '1.234,5675']);
+        $ok1 = $readBack('cmpW1', 'v_dec') === '20.00' && $readBack('cmpW1', 'v_num') === '1234.568';
+        $db->where('k', 'cmpW1')->update('types', ['v_dec' => '-19,994']);
+        $ok2 = $readBack('cmpW1', 'v_dec') === '-19.99';
+        $db->insertMulti('types', [['k' => 'cmpW2', 'v_dec' => '0,005'], ['k' => 'cmpW3', 'v_dec' => '1 234,565']]);
+        $ok3 = $readBack('cmpW2', 'v_dec') === '0.01' && $readBack('cmpW3', 'v_dec') === '1234.57';
+        $db->onDuplicate(['v_dec'])->insert('types', ['k' => 'cmpW2', 'v_dec' => '9,995']);
+        $ok4 = $readBack('cmpW2', 'v_dec') === '10.00';
+        return ($ok1 && $ok2 && $ok3 && $ok4) ?: var_export([$ok1, $ok2, $ok3, $ok4, $readBack('cmpW2', 'v_dec')], true);
+    });
+
+    section('1.5.0 – Thousands separators with spaces');
+
+    $NB  = "\u{00A0}";
+    $NNB = "\u{202F}";
+
+    test('Valid space groups (space, U+00A0, U+202F) in AUTO / DE / EN', function () use ($db, $NB, $NNB) {
+        $cases = [
+            ['1 234,5', 'auto', '1234.5'], ["1{$NB}234,5", 'auto', '1234.5'], ["1{$NNB}234,5", 'auto', '1234.5'],
+            ['1 234', 'auto', '1234'], ['1 234 567,89', 'auto', '1234567.89'], ['1 234.5', 'auto', '1234.5'],
+            ["-1{$NB}234{$NB}567", 'auto', '-1234567'], ['  12 345,67  ', 'auto', '12345.67'], ["{$NB}1 234,5{$NNB}", 'auto', '1234.5'],
+            ['1 234,5', 'de', '1234.5'], ['1 234 567', 'de', '1234567'], ["1{$NNB}234,50", 'de', '1234.50'],
+            ['1 234.5', 'en', '1234.5'], ['1 234 567', 'en', '1234567'], ["1{$NB}234.50", 'en', '1234.50'],
+        ];
+        foreach ($cases as [$in, $fmt, $exp]) {
+            $got = $db->decimal($in, $fmt);
+            if ($got !== $exp) return "decimal(" . json_encode($in) . ", $fmt) = " . var_export($got, true) . ", expected $exp";
+        }
+        return true;
+    });
+
+    test('Invalid space groups → exception in AUTO / DE / EN', function () use ($db, $NB, $NNB) {
+        $bad = [
+            '12 34,5', '1 2 3', '1 234.567,8', '1 234,567.8', '1.234 567', '1,234 567', '1 23', '1234 567', '1 2345',
+            '1 234,5 6', '1,23 4', '1.23 4', '1  234', '- 1 234', '1 234 ', "12{$NB}34,5", "1{$NB}2{$NB}3",
+            "1{$NB}234.567,8", "1{$NNB}234,5{$NNB}6", "1 234{$NB}567", "1{$NB}234{$NNB}567", ' 1 2 3 ',
+        ];
+        foreach (['auto', 'de', 'en'] as $fmt) {
+            foreach ($bad as $in) {
+                if ($in === '1 234 ') continue; // trailing whitespace is trimmed → valid
+                try {
+                    $got = $db->decimal($in, $fmt);
+                    return "no exception for " . json_encode($in) . " ($fmt) → " . var_export($got, true);
+                } catch (\InvalidArgumentException) {
+                }
+            }
+        }
+        return $db->decimal('1 234 ') === '1234' ?: 'trailing space';
+    });
+
+    test('Invalid space groups on write and in WHERE → exception, nothing stored', function () use ($db, $rawPdo, $T2, $NB) {
+        foreach (['12 34,5', '1 2 3', "1{$NB}234.567,8"] as $in) {
+            try {
+                $db->insert('types', ['k' => 'cmpX', 'v_dec' => $in]);
+                return 'insert accepted ' . json_encode($in);
+            } catch (\InvalidArgumentException) {
+            }
+            try {
+                $db->where('v_dec', $in)->get('types', null, 'k');
+                return 'where accepted ' . json_encode($in);
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        return (int)$rawPdo->query("SELECT COUNT(*) FROM `{$T2}` WHERE k = 'cmpX'")->fetchColumn() === 0;
+    });
+
+    test('Valid space groups on write and in WHERE', function () use ($db, $readBack, $keys, $NB) {
+        $db->insert('types', ['k' => 'cmpS', 'v_dec' => "1{$NB}234,56"]);
+        $r = $db->where('v_dec', '1 234,56')->where('k', 'cmpS')->get('types', null, 'k');
+        return ($readBack('cmpS', 'v_dec') === '1234.56' && $keys($r) === 'cmpS') ?: $readBack('cmpS', 'v_dec');
+    });
+
+    test('clearColumnCache() nach ALTER TABLE per rawQuery()', function () use ($db, $readBack) {
+        $db->rawQuery("ALTER TABLE `" . DB_PREFIX . "types` ADD `v_alter` VARCHAR(40) NULL");
+        $db->insert('types', ['k' => 'alter1', 'v_alter' => '1.234,56']);
+        $ok1 = $readBack('alter1', 'v_alter') === '1.234,56';
+        $db->rawQuery("UPDATE `" . DB_PREFIX . "types` SET v_alter = NULL");
+        $db->rawQuery("ALTER TABLE `" . DB_PREFIX . "types` MODIFY `v_alter` DECIMAL(12,2) NULL");
+        $db->insert('types', ['k' => 'alter2', 'v_alter' => '1.234,56']);
+        $ok2 = $readBack('alter2', 'v_alter') === '1234.56';
+        $db->rawQuery("ALTER TABLE `" . DB_PREFIX . "types` DROP `v_alter`");
+        return ($ok1 && $ok2) ?: 'Werte: ' . var_export([$ok1, $ok2], true);
     });
 }
 

@@ -6,6 +6,91 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [1.5.0] – 2026-12-02
+
+Focus: automatic decimal normalization is now driven by the **actual column type**, and numeric
+input is validated by PDOdb itself – independent of the SQL mode.
+Up to 1.4.0 every bound string was normalized heuristically. This altered IP addresses
+(`"178.248.243.197"` → `"178248243197"`, `"192.168.100.200"` → `"192168100200"`) and other texts.
+
+### Changed (behaviour – see "Migration to 1.5.0" in the README)
+- **Normalization only for known decimal columns**: `DECIMAL`, `NUMERIC`, `FLOAT`, `DOUBLE`, `REAL`
+  (incl. `FIXED`/`DEC`). All other types (CHAR/VARCHAR, TEXT, JSON, BINARY/VARBINARY/BLOB, ENUM/SET,
+  date/time, INET4/INET6 …) and columns of unknown type receive strings **unchanged**.
+- **A single dot is always the decimal point** in the automatic path: `"1.234"` stays `1.234` (1.4.0: `1234`).
+  Repeated dots with exact groups of three (`"1.234.567"`) are still thousands separators.
+  For German input without decimals use `decimal('1.234', PDOdb::DECIMAL_DE)` → `"1234"`.
+- **`rawQuery()` / `rawQueryOne()` / `rawQueryValue()` no longer normalize strings** (target type unknown).
+  Use `$db->decimal()` explicitly. No SQL parsing is done to guess column types.
+- **Numeric validation independent of the SQL mode** (INSERT, REPLACE, UPDATE, insertBulk, ON DUPLICATE KEY UPDATE,
+  WHERE comparisons, joinWhere):
+  - integer columns accept only integers (`"42"`, `" -7 "`, `"00123"`). `"19,90"`, `"1.234"`, `"abc"`, `"12abc"` and,
+    in writes, `""` throw an `InvalidArgumentException` instead of being stored as `0`/`20`/`1234`/`12`.
+  - decimal columns accept unambiguous decimals and numeric literals (`"1e2"`). `"1.4.0"`, `"abc"` and, in writes, `""`
+    throw an `InvalidArgumentException` instead of being stored as `0.00` (1.4.0: `number_format((float)'abc')`).
+  - In WHERE comparisons an empty string remains a valid comparison value (unchanged from 1.4.0).
+    `LIKE`, `SOUNDS LIKE`, `HAVING`, `whereRaw()`, `rawQuery()` are not validated.
+  - Range checks (e.g. negative values for UNSIGNED, overflow) are still left to the database.
+- **DECIMAL without float conversion**: scaling to the column's scale is done exactly on the string
+  (round half away from zero). High precision values such as `DECIMAL(30,10)` stay exact.
+  Rounding happens **only on writes**; comparisons (WHERE, OR WHERE, joinWhere, IN/NOT IN, BETWEEN/NOT BETWEEN,
+  incl. nested subqueries) normalize the format only and keep the exact value (`'19,999'` → `'19.999'`, not `20.00`).
+- **Spaces as thousands separators** (` `, U+00A0, U+202F) are validated strictly in `DECIMAL_AUTO`, `DECIMAL_DE`
+  and `DECIMAL_EN`: first group 1–3 digits, then exact groups of three, one space type per value, no combination
+  with `.`/`,` thousands, no spaces in the fraction. Leading/trailing whitespace is trimmed.
+  `"1 234,5"` → `1234.5`; `"12 34,5"`, `"1 2 3"`, `"1 234.567,8"` throw.
+- **Floats** are bound in their shortest exact form (`19.9` instead of `"19.899999999999999"`, `1.0E-5` → `"0.00001"`).
+- **Booleans** are bound as `"1"`/`"0"` (1.4.0 bound `false` as `""` in some paths → error for INT columns).
+- No normalization at parameter-binding time (`_bindParam()`) anymore – no double normalization;
+  values explicitly bound as strings stay untouched.
+- Column types are read once per table and instance (`DESCRIBE`, cached per connection and table) as soon as a
+  string is written to or compared with a column of that table.
+
+### Added
+- `decimal(string|int|float|null $value, string $format = PDOdb::DECIMAL_AUTO): ?string` – explicit, validated
+  normalization. Formats: `DECIMAL_AUTO` (default, single dot = decimal point), `DECIMAL_DE` (dot = thousands,
+  comma = decimal), `DECIMAL_EN` (comma = thousands, dot = decimal). Invalid/ambiguous input throws.
+- Constants `PDOdb::DECIMAL_AUTO`, `PDOdb::DECIMAL_DE`, `PDOdb::DECIMAL_EN`.
+- `ip(string $ip): string` – validates IPv4/IPv6 (`FILTER_VALIDATE_IP`, private, loopback and IPv4-mapped
+  addresses allowed, no CIDR) and returns the address unchanged.
+- `whereIP()` / `orWhereIP()` – WHERE for IPv4/IPv6 (auto-detected), arrays with `IN`/`NOT IN`.
+  Works with VARCHAR/CHAR and MariaDB `INET4`/`INET6`.
+- `clearColumnCache()` – drops cached column types of the connection; `rawQuery()` calls it automatically
+  for `ALTER`/`CREATE`/`DROP`/`RENAME`/`TRUNCATE`.
+
+### Fixed
+- IP addresses and other texts containing dots/commas were altered in WHERE, UPDATE, ON DUPLICATE KEY UPDATE,
+  JOIN conditions and `rawQuery()`.
+- `insert()` / `replace()` / `insertBulk()`: the comma normalization introduced in 1.3.7 never applied here
+  (column type was looked up without a table name) – `"19,90"` into DECIMAL failed. Now normalized.
+- **Subqueries ignored the table prefix** (`subQuery()->get('users')` queried `users` instead of `tst_users`).
+  The prefix is now applied; names that already start with the prefix or are database-qualified (`db.table`)
+  are not prefixed twice, so code that passed fully prefixed names keeps working. Aliases and nested subqueries
+  are supported.
+- **Nested subqueries** failed with "Cannot access offset of type string on string" in `getSubQuery()`.
+- Subqueries resolve column types through the creating instance (the type lookup could previously reset the
+  subquery's state).
+- `joinWhere()`: values are normalized/validated by the column type of the joined table.
+- Comparison values were rounded to the column scale (`where('price', '19,999')` on `DECIMAL(10,2)` became
+  `= 20.00`, shifting `<`, `>`, `BETWEEN` bounds). Found during 1.5.0 review, fixed before release.
+- The decimal parser removed **all** spaces before parsing, so `"12 34,5"` became `1234.5` and `"1 2 3"` became
+  `123`. Found during 1.5.0 review, fixed before release.
+
+### Known issues (unchanged from 1.4.0)
+- `having()` with an aggregate expression (`having('MAX(price)', …)`) quotes the expression as a column name
+  and fails with a syntax error. Use a SELECT alias instead. Not related to 1.5.0 changes.
+- Column cache keyed by connection **and** table (was table only); prefixes and table/JOIN aliases are resolved.
+
+### Deprecated (unchanged, still available in 1.5.0)
+- `escape()`, `map()`, `query()`, direct `$pageLimit` assignment and `$count` / `$totalCount` / `$totalPages`
+  property access remain available; their removal is now scheduled for **v2.0.0** (was "v1.5.x").
+- `_normalizeDecimalStringSimple()` (1.4.0 heuristic) is kept, marked deprecated and no longer used internally.
+
+### Tests
+- `examples/testrun.php`: new sections "1.5.0 – …" (50 tests). Every value is stored in MariaDB and read back,
+  identical inputs against different column types, all binding paths, non-strict SQL mode, subqueries with prefix,
+  aliases and nesting. All 67 existing tests still pass (117/117 on MariaDB 10.11).
+
 ## [1.4.0] – 2026-05-14
 
 ### Added

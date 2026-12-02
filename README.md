@@ -70,7 +70,10 @@ $users = $db->whereInt('active', 1)
 
 ## Features
 
-- ✅ **Type-safe WHERE methods** – `whereInt()`, `whereFloat()`, `whereString()`, `whereBool()`, `whereDate()`, `whereLike()`, `whereSoundsLike()` and more
+- ✅ **Type-safe WHERE methods** – `whereInt()`, `whereFloat()`, `whereString()`, `whereBool()`, `whereDate()`, `whereIP()`, `whereLike()`, `whereSoundsLike()` and more
+- ✅ **Column-type aware decimal normalization** – `"19,90"` → `19.90` only for DECIMAL/FLOAT/DOUBLE columns, strings stay untouched (1.5.0)
+- ✅ **Numeric validation independent of the SQL mode** – invalid numbers never end up as `0` (1.5.0)
+- ✅ **IPv4 / IPv6 helpers** – `ip()`, `whereIP()`, `orWhereIP()` incl. MariaDB `INET4`/`INET6`
 - ✅ **Prepared statements** – all values are bound automatically, never interpolated
 - ✅ **Heuristic injection check** – blocks obvious attack patterns like `1 OR 1=1` before they even reach the DB
 - ✅ **Fluent or step-by-step API** – both work, both produce the same SQL
@@ -135,6 +138,108 @@ try {
 
 ---
 
+## Decimal normalization & numeric validation (1.5.0)
+
+German decimal input (`"19,90"`, `"1.234,56"`) is converted automatically – **but only when the target column
+is known to be `DECIMAL`, `NUMERIC`, `FLOAT`, `DOUBLE` or `REAL`**. Every other column type and every column
+whose type cannot be determined receives the string unchanged.
+
+| Path | Normalized / validated? |
+|---|---|
+| `insert()`, `replace()`, `insertBulk()`, `update()`, `onDuplicate()` | yes, by column type |
+| `where()`, `orWhere()` with `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN` (base table, aliases, JOIN aliases) | yes, by column type |
+| `joinWhere()` | yes, by the joined table's column type |
+| Subqueries (incl. nested) | yes (column types via the parent instance) |
+| `rawQuery()`, `whereRaw()`, `func()`, `expr()`, `HAVING`, `LIKE` | **no** – use `$db->decimal()` |
+
+### Rules (automatic path and `decimal()` with the default `DECIMAL_AUTO`)
+
+| Input | Result | Rule |
+|---|---|---|
+| `19,90` | `19.90` | a single comma is the decimal separator |
+| `19.90`, `1.234` | `19.90`, `1.234` | a single dot is the decimal point |
+| `1.234,56` / `1,234.56` | `1234.56` | both present: the last one is the decimal separator, the other must be a valid thousands separator |
+| `1.234.567` / `1,234,567` | `1234567` | repeated separator with exact groups of three = thousands |
+| `-1.234,56`, `+5` | `-1234.56`, `5` | sign is kept / `+` dropped |
+| `1 234,50`, `1 234 567` | `1234.50`, `1234567` | spaces (` `, U+00A0, U+202F) are thousands separators only: first group 1–3 digits, then exact groups of three, one space type per value |
+| `12 34,5`, `1 2 3`, `1 234.567,8`, `1 234,5 6` | – | invalid: wrong grouping, spaces combined with `.`/`,` thousands, spaces in the fraction |
+| `00123456` | `00123456` | digits only → unchanged |
+| ` 19,90 ` | `19.90` | leading/trailing whitespace is trimmed |
+| `1.4.0`, `1.23,4`, `abc` | – | invalid: `decimal()` throws; for a decimal column the write/compare throws |
+
+The space rules apply identically to `DECIMAL_AUTO`, `DECIMAL_DE` and `DECIMAL_EN`
+(`decimal('1 234,5', PDOdb::DECIMAL_DE)` → `"1234.5"`, `decimal('1 234.5', PDOdb::DECIMAL_EN)` → `"1234.5"`).
+Invalid input is never silently corrected.
+
+### Rounding: writes only
+
+Rounding to the column scale (round half away from zero, exact on the string) happens **only when writing**
+(`insert`, `replace`, `update`, `insertMulti`/`insertBulk`, `onDuplicate`).
+Comparisons (`where`, `orWhere`, `joinWhere`, `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, also inside nested subqueries)
+only normalize the **format**; the value stays exact and MariaDB compares it exactly:
+
+```php
+// v_dec DECIMAL(10,2) contains 19.99 and 20.00
+$db->insert('t', ['v_dec' => '19,999']);   // stored as 20.00
+$db->where('v_dec', '19,999')->get('t');   // WHERE v_dec = '19.999' → no match (not 20.00)
+$db->where('v_dec', '19,999', '<=')->get('t'); // 19.99 only
+```
+
+`HAVING` values are bound as given (no normalization, no rounding) – use `$db->decimal()` for locale input.
+
+### Explicit formats
+
+`AUTO` cannot know whether `1.234` is German "one thousand two hundred thirty-four" or "1.234".
+If you know the format, say so:
+
+```php
+use decMuc\PDOdb\PDOdb;
+
+$db->decimal('1.234');                       // "1.234"  (AUTO: single dot = decimal point)
+$db->decimal('1.234', PDOdb::DECIMAL_DE);    // "1234"   (DE: dot = thousands, comma = decimal)
+$db->decimal('1.234,56', PDOdb::DECIMAL_DE); // "1234.56"
+$db->decimal('1,234', PDOdb::DECIMAL_EN);    // "1234"   (EN: comma = thousands, dot = decimal)
+$db->decimal('1,234.56', PDOdb::DECIMAL_DE); // InvalidArgumentException
+```
+
+### Validation independent of the SQL mode
+
+A non-strict MariaDB/MySQL silently stores `0` (or a truncated number) for invalid numeric strings.
+PDOdb 1.5.0 rejects such values itself, before the query is sent:
+
+| Column | Accepted | Rejected with `InvalidArgumentException` |
+|---|---|---|
+| INT types | `"42"`, `" -7 "`, `"00123"`, PHP `int` | `"19,90"`, `"1.234"`, `"abc"`, `"12abc"`, `""` (writes) |
+| DECIMAL/FLOAT types | unambiguous decimals, numeric literals (`"1e2"`), PHP `int`/`float` | `"1.4.0"`, `"abc"`, `""` (writes) |
+
+In WHERE comparisons an empty string is still accepted. Range checks (UNSIGNED, overflow) remain the database's job.
+
+### IP addresses
+
+```php
+$db->insert('servers', ['ipAddress' => $db->ip('178.248.243.197')]); // validated, unchanged
+$db->whereIP('ipAddress', '2001:db8::1')->get('servers');
+$db->whereIP('ipAddress', ['10.0.0.1', '::1'], 'IN')->get('servers');
+```
+
+`ip()`, `whereIP()` and `orWhereIP()` accept IPv4 and IPv6 (incl. private, loopback and IPv4-mapped addresses,
+no CIDR) and work with VARCHAR/CHAR as well as MariaDB `INET4`/`INET6` columns.
+
+### Migration to 1.5.0
+
+1. **`rawQuery()` no longer converts strings.** Wrap user-entered decimals passed to `rawQuery()` / `rawQueryOne()` /
+   `rawQueryValue()` with `$db->decimal()`.
+2. **`"1.234"` (single dot) is now 1.234, not 1234.** If your forms send German thousands without decimals,
+   use `$db->decimal($value, PDOdb::DECIMAL_DE)`.
+3. **Invalid numbers throw** (`InvalidArgumentException`) for integer and decimal columns – including `""` in writes.
+   Convert optional empty fields to `null` (or an integer) before saving.
+4. **Subqueries now use the table prefix.** Fully prefixed names keep working; nothing to change unless you relied
+   on subqueries reaching unprefixed tables while a prefix is configured – use the `db.table` form for those.
+5. After schema changes outside `rawQuery()` within the same request call `$db->clearColumnCache()`.
+6. Workarounds for the old heuristic (e.g. padding values to the column scale) keep working but are no longer needed.
+
+---
+
 ## Error Handling
 
 PDOdb throws real exceptions – no more white screens, no more silent failures.
@@ -153,7 +258,13 @@ try {
 
 ## Roadmap
 
-**v1.4.0** *(current)*
+**v1.5.0** *(current)*
+- Column-type aware decimal normalization (no more altered IP addresses or texts)
+- `decimal()` with explicit formats (`DECIMAL_AUTO`, `DECIMAL_DE`, `DECIMAL_EN`), `ip()`, `whereIP()`, `orWhereIP()`, `clearColumnCache()`
+- Numeric validation independent of the SQL mode, exact DECIMAL scaling without float conversion
+- Subqueries honour the table prefix; nested subqueries fixed
+
+**v1.4.0**
 - `whereLike()` / `whereNotLike()` with wildcard modes (`both`, `left`, `right`, `none`)
 - `whereSoundsLike()` using MySQL `SOUNDS LIKE`
 - `whereGroup()` / `openWhereGroup()` / `closeWhereGroup()` for parenthesized conditions

@@ -8,7 +8,7 @@
  * @copyright Copyright (c) 2025 L. Fischer
  * @license   https://opensource.org/licenses/MIT MIT License
  * @link      https://github.com/decMuc/PDOdb
- * @version   1.4.0
+ * @version   1.5.0
  * @inspired-by https://github.com/ThingEngineer/PHP-MySQLi-Database-Class
  */
 
@@ -90,7 +90,8 @@ final class PDOdb
     // ==[ 05. Query Helpers & Meta ]==
 
     protected bool $isSubQuery = false;                                // Is subQuery builder?
-    protected array $_columnCache = [];                                // Column type cache per table
+    protected array $_columnCache = [];                                // Column type cache per connection|table
+    protected ?self $_metaSource = null;                               // Subqueries: parent instance for column types
 
     protected array $_checkBulkInput = [];                             // Check flag per connection
     // ==[ 06. Errors, Locks & Transactions ]==
@@ -184,6 +185,10 @@ final class PDOdb
         // Erst danach wird geprüft, ob es sich um eine Subquery handelt aus $$key = $val; wenn host Alias oder leer ist
         if ($isSubQuery) {
             $this->isSubQuery = true;
+            // 1.5.0: subqueries inherit the prefix of the creating instance (lost up to 1.4.0)
+            if (isset($prefix) && is_string($prefix) && preg_match('/^[a-zA-Z0-9_]*$/', $prefix)) {
+                $this->prefix[$this->defConnectionName] = $prefix;
+            }
             return;
         }
 
@@ -507,7 +512,7 @@ final class PDOdb
      *
      * @param string $str Input string.
      * @return string The input string untouched.
-     * @deprecated Will be removed in v1.5.x – use rawQuery() instead.
+     * @deprecated Will be removed in v2.0.0 – use rawQuery() instead.
      */
     public function escape(string $str): string
     {
@@ -693,7 +698,7 @@ final class PDOdb
      *
      * @param string $idField The field name to use as array key in result set.
      * @return self
-     * @deprecated Will be removed in v1.5.x – use rawQuery() instead.
+     * @deprecated Will be removed in v2.0.0 – use rawQuery() instead.
      */
     public function map(string $idField): self
     {
@@ -816,7 +821,7 @@ final class PDOdb
         ) {
             $this->logNotice(
                 "Notice: No setPageLimit() or \$pageLimit call on instance '{$this->defConnectionName}'. "
-                . "Using fallback value ($limit). This behavior will be removed in v1.5.x"
+                . "Using fallback value ($limit). This behavior will be removed in v2.0.0"
             );
         }
 
@@ -1369,7 +1374,9 @@ final class PDOdb
         }
 
         // Optional: Dummy-Eintrag entfernen, falls vorhanden
-        if (isset($this->_bindParams[0]) && $this->_bindParams[0]['value'] === null) {
+        // 1.5.0: Parameter verschachtelter Subqueries sind bereits flache Werte (kein ['value' => …])
+        if (isset($this->_bindParams[0]) && is_array($this->_bindParams[0])
+            && array_key_exists('value', $this->_bindParams[0]) && $this->_bindParams[0]['value'] === null) {
             array_shift($this->_bindParams);
         }
 
@@ -1407,12 +1414,15 @@ final class PDOdb
      */
     public function subQuery(string $subQueryAlias = ''): self
     {
-        return new self([
+        $sub = new self([
             'host'       => $subQueryAlias,
             'isSubQuery' => true,
             'instanz'    => $this->defConnectionName,
             'prefix'     => $this->getPrefix(),
         ]);
+        // 1.5.0: column types via the creating instance's connection (subqueries have none)
+        $sub->_metaSource = $this;
+        return $sub;
     }
 
     // Transaction
@@ -3272,7 +3282,7 @@ final class PDOdb
             $this->_tableAlias = null;
         }
 
-        $prefixed = $this->getPrefix() . $table;
+        $prefixed = $this->_prefixTable($table);
         $this->_tableName = $alias ? "{$prefixed} {$alias}" : $prefixed;
 
         $columnList = is_array($columns) ? implode(', ', $columns) : $columns;
@@ -3428,7 +3438,7 @@ final class PDOdb
     {
         $this->_count = 0;
         $tableName = $this->_secureValidateTable($tableName);
-        $insertData = $this->_secureValidateInsertValues($insertData);
+        $insertData = $this->_secureValidateInsertValues($insertData, 'insert', $this->getPrefix() . $tableName);
         return $this->_buildInsert($tableName, $insertData, 'INSERT');
     }
 
@@ -3448,7 +3458,7 @@ final class PDOdb
     protected function insertMultis(string $tableName, array $insertData): int
     {
         $tableName = $this->_secureValidateTable($tableName);
-        $insertData = $this->_secureValidateInsertValues($insertData);
+        $insertData = $this->_secureValidateInsertValues($insertData, 'insert', $this->getPrefix() . $tableName);
         return $this->_buildInsert($tableName, $insertData, 'INSERT');
     }
 
@@ -3570,11 +3580,35 @@ final class PDOdb
 
         foreach ($multiRows as $row) {
             foreach ($columns as $col) {
-                $bindParams[] = $row[$col] ?? null;
+                $bindParams[] = $this->_scalarForBind($row[$col] ?? null);
             }
         }
 
         $table = $this->getPrefix() . $tableName;
+
+        // 1.5.0: per-column normalization/validation – column types once per table (cache), not per row
+        $decimalCols = [];
+        foreach ($columns as $col) {
+            $meta = $this->_secureGetColumnMeta((string)$col, $table);
+            $kind = $this->_columnKind($meta);
+            if ($kind === 'decimal' || $kind === 'int') {
+                $decimalCols[$col] = $kind;
+            }
+        }
+        if ($decimalCols !== []) {
+            $bindParams = [];
+            foreach ($multiRows as $row) {
+                foreach ($columns as $col) {
+                    $v = $row[$col] ?? null;
+                    if (isset($decimalCols[$col]) && is_string($v)) {
+                        // column type is cached → no further query
+                        $v = $this->_prepareValueForColumn((string)$col, $v, $table);
+                    }
+                    $bindParams[] = $this->_scalarForBind($v);
+                }
+            }
+        }
+
         $quotedCols = implode(', ', array_map(fn($col) => "`$col`", $columns));
         $sql = "INSERT INTO {$table} ({$quotedCols}) VALUES {$allPlaceholders}";
 
@@ -3634,7 +3668,7 @@ final class PDOdb
      * @param int|array|null  $numRows Optional LIMIT or [offset, count] array.
      * @return bool|array|string Result rows (may be mapped or JSON if returnMode is 'json').
      * @throws \PDOException On query error.
-     * @deprecated Will be removed in v1.5.x – use rawQuery() instead.
+     * @deprecated Will be removed in v2.0.0 – use rawQuery() instead.
      *
      */
     public function query(string $query, int|array|null $numRows = null): bool|array|string
@@ -3703,7 +3737,7 @@ final class PDOdb
     {
         $this->_count = 0;
         $tableName = $this->_secureValidateTable($tableName);
-        $insertData = $this->_secureValidateInsertValues($insertData);
+        $insertData = $this->_secureValidateInsertValues($insertData, 'replace', $this->getPrefix() . $tableName);
         return $this->_buildInsert($tableName, $insertData, 'REPLACE');
     }
 
@@ -3778,7 +3812,7 @@ final class PDOdb
         $this->_count = 0;
 
         $tableName = $this->_secureValidateTable($tableName);
-        $insertData = $this->_secureValidateInsertValues($insertData);
+        $insertData = $this->_secureValidateInsertValues($insertData, 'update', $this->getPrefix() . $tableName);
 
         $this->_tableName = $this->getPrefix() . $tableName;
         $this->_query = 'UPDATE ' . $this->_tableName;
@@ -3866,8 +3900,9 @@ final class PDOdb
                     $paramKey = is_int($key)
                         ? $key + 1                                                        // positional: 1, 2, 3
                         : (str_starts_with((string)$key, ':') ? $key : ':' . $key);      // named: :role oder role → :role
-                    $value = $this->_normalizeDecimalStringSimple($value);
-                    $stmt->bindValue($paramKey, $value);
+                    // 1.5.0: strings are NOT normalized anymore (target type unknown).
+                    // Use $db->decimal() explicitly for decimal values.
+                    $stmt->bindValue($paramKey, $this->_scalarForBind($value));
                 }
             }
 
@@ -3878,6 +3913,11 @@ final class PDOdb
             $this->_stmtErrno = null;
 
             $type = strtoupper(strtok(ltrim($query), " "));
+
+            // schema change → drop cached column types of this connection
+            if (in_array($type, ['ALTER', 'CREATE', 'DROP', 'RENAME', 'TRUNCATE'], true)) {
+                $this->clearColumnCache();
+            }
 
             return match ($type) {
                 'SELECT', 'SHOW', 'DESCRIBE', 'EXPLAIN' => $this->_mapResultByKey($stmt->fetchAll($this->getPdoFetchMode())),
@@ -4050,13 +4090,15 @@ final class PDOdb
      */
     protected function _bindParam(mixed $value): void
     {
+        // 1.5.0: no decimal normalization at binding time. Strings stay unchanged;
+        // column-type based normalization happens earlier (_prepareValueForColumn()).
         if (is_array($value) && isset($value['value'], $value['type'])) {
-            $value['value'] = $this->_normalizeDecimalStringSimple($value['value']);
+            $value['value'] = $this->_scalarForBind($value['value']);
             $this->_bindParams[] = $value;
             return;
         }
 
-        $value = $this->_normalizeDecimalStringSimple($value);
+        $value = $this->_scalarForBind($value);
 
         static $typeMap = [
             'integer' => \PDO::PARAM_INT,
@@ -4150,6 +4192,15 @@ final class PDOdb
 
             $this->_query .= $this->_secureEscapeTableAndColumn($column);
             $comp = strtoupper(trim($comparison));
+
+            // 1.5.0: normalization/validation only for known numeric column types
+            if ($operator === 'WHERE' && !is_object($value) && $value !== null
+                && in_array($comp, ['=', '!=', '<>', '<', '<=', '>', '>=', 'IN', 'NOT IN', 'BETWEEN', 'NOT BETWEEN'], true)
+                && !(is_array($value) && count($value) === 1 && (isset($value['[F]']) || isset($value['[I]']) || isset($value['[N]'])))) {
+                $value = is_array($value)
+                    ? array_map(fn($v) => $this->_prepareValueForColumn($column, $v, null, false), $value)
+                    : $this->_prepareValueForColumn($column, $value, null, false);
+            }
 
             // SubQuery
             if (is_object($value) && method_exists($value, 'getSubQuery')) {
@@ -4397,6 +4448,7 @@ final class PDOdb
         $columns = [];
         $placeholders = [];
         $this->_bindParams = [];
+        $this->_tableName = $table; // for ON DUPLICATE KEY UPDATE (column types)
 
         foreach ($insertData as $col => $val) {
             $columns[] = $this->_addTicks($col);
@@ -4425,9 +4477,9 @@ final class PDOdb
                 continue;
             }
 
-            // Normalwert → gebindet
+            // plain value → bound (strings unchanged)
             $placeholders[] = '?';
-            $this->_bindParams[] = $val;
+            $this->_bindParams[] = $this->_scalarForBind($val);
         }
 
         $columnsStr      = implode(', ', $columns);
@@ -4572,7 +4624,9 @@ final class PDOdb
                     $this->_query .= " {$concat} {$col}";
                     $this->_query .= ($value === null || $value === 'DBNULL') ? " {$operator} NULL" : " {$operator} ?";
                     if ($value !== null && $value !== 'DBNULL') {
-                        $this->_bindParam($value);
+                        $joinBase = is_string($joinTable) ? (preg_split('/\s+/', trim($joinTable))[0] ?? null) : null;
+                        $colName  = str_contains($column, '.') ? substr($column, strrpos($column, '.') + 1) : $column;
+                        $this->_bindParam($joinBase !== null ? $this->_prepareValueForColumn($colName, $value, $joinBase, false) : $value);
                     }
                 }
             }
@@ -4659,7 +4713,8 @@ final class PDOdb
                     ? $tableData[$column]
                     : null;
             } else {
-                $updatePairs[$key] = $val;
+                // explicit values: normalize by column type (values from $tableData are already normalized)
+                $updatePairs[$key] = is_string($val) ? $this->_prepareValueForColumn((string)$key, $val) : $val;
             }
         }
 
@@ -5373,53 +5428,239 @@ final class PDOdb
     }
 
     /**
-     * Retrieves column metadata for a given column in the current base table.
+     * Applies the table prefix to a table name.
      *
-     * @param string $column
-     * @return array{name: string, type: string, enumValues?: string[]}|null
+     * Main instance: unchanged behaviour (prefix is always prepended).
+     * Subqueries (1.5.0): the prefix is not prepended twice when the name already
+     * starts with it, and names qualified with a database ("db.table") stay unchanged –
+     * existing code that passed fully prefixed names to subqueries keeps working.
      */
-    protected function _secureGetColumnMeta(string $column): ?array
+    protected function _prefixTable(string $table): string
     {
-        $table = $this->_secureGetBaseTableName();
+        $prefix = $this->getPrefix();
+        if ($prefix === '') {
+            return $table;
+        }
+        if ($this->isSubQuery && (str_starts_with($table, $prefix) || str_contains($table, '.'))) {
+            return $table;
+        }
+        return $prefix . $table;
+    }
 
-        if (!$table || preg_match('/[^\w$]/', $table)) {
+    /**
+     * Retrieves column metadata for a column of the current base table or of an explicitly given table.
+     *
+     * 1.5.0:
+     * - Optional table name (incl. prefix); defaults to the current base table.
+     * - Cached per connection and table: at most one DESCRIBE per table and instance.
+     * - Additionally returns 'dbtype' (full type, e.g. "decimal(10,2) unsigned").
+     * - Subquery instances ask the creating instance (they have no connection of their own).
+     *
+     * @param string      $column Column name (without table qualifier/backticks)
+     * @param string|null $table  Table name incl. prefix
+     * @return array{name: string, type: string, dbtype: string, enumValues?: string[]}|null
+     */
+    protected function _secureGetColumnMeta(string $column, ?string $table = null): ?array
+    {
+        $table = $table ?? $this->_secureGetBaseTableName();
+
+        if ($this->isSubQuery) {
+            return $this->_metaSource !== null && $table !== null
+                ? $this->_metaSource->_secureGetColumnMeta($column, $table)
+                : null;
+        }
+
+        $column = trim($column, '` ');
+
+        if (!$table || preg_match('/[^\w$]/', $table) || $column === '') {
             return null;
         }
 
-        // Cache hit
-        if (isset($this->_columnCache[$table][$column])) {
-            $entry = $this->_columnCache[$table][$column];
-            return is_array($entry) && isset($entry['name'], $entry['type']) ? $entry : null;
-        }
+        $key = $this->defConnectionName . '|' . $table;
 
-        try {
-            $pdo = $this->connect($this->defConnectionName);
-            $stmt = $pdo->query("DESCRIBE `{$table}`");
-            $columns = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        if (!isset($this->_columnCache[$key])) {
+            try {
+                $pdo = $this->connect($this->defConnectionName);
+                $stmt = $pdo->query("DESCRIBE `{$table}`");
+                $columns = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+            } catch (\Throwable $e) {
+                // unknown table / no access: do not cache, no normalization
+                $this->logException($e, '_secureGetColumnMeta');
+                return null;
+            }
 
+            $this->_columnCache[$key] = [];
             foreach ($columns as $col) {
-                $colName = $col['Field'];
-                $colType = strtolower($col['Type']);
-
+                $colType  = strtolower((string)$col['Type']);
                 $baseType = preg_split('/\s+/', preg_replace('/\(.*/', '', $colType))[0] ?? '';
-
-                $entry = ['name' => $colName, 'type' => $baseType];
+                $entry    = ['name' => (string)$col['Field'], 'type' => $baseType, 'dbtype' => $colType];
 
                 if (str_starts_with($colType, 'enum')) {
                     preg_match_all("/'([^']+)'/", $colType, $matches);
                     $entry['enumValues'] = $matches[1] ?? [];
                 }
 
-                $this->_columnCache[$table][$colName] = $entry;
+                $this->_columnCache[$key][strtolower((string)$col['Field'])] = $entry;
             }
+        }
 
-            $entry = $this->_columnCache[$table][$column] ?? null;
-            return is_array($entry) && isset($entry['name'], $entry['type']) ? $entry : null;
+        return $this->_columnCache[$key][strtolower($column)] ?? null;
+    }
 
-        } catch (\Throwable $e) {
-            $this->logException($e, '_secureGetColumnMeta');
+    /**
+     * Drops the cached column types of this connection (e.g. after ALTER TABLE).
+     * rawQuery() calls this automatically for DDL statements.
+     */
+    public function clearColumnCache(): void
+    {
+        $prefix = $this->defConnectionName . '|';
+        foreach (array_keys($this->_columnCache) as $k) {
+            if (str_starts_with((string)$k, $prefix)) {
+                unset($this->_columnCache[$k]);
+            }
+        }
+    }
+
+    /**
+     * Resolves table and column of a (possibly qualified) column expression.
+     * Supports "col", "alias.col", "table.col" and backticks; aliases of the base table
+     * and of JOIN tables are resolved. Functions → null.
+     *
+     * @return array{0:string,1:string}|null [table incl. prefix, column]
+     */
+    protected function _resolveColumnTable(string $column): ?array
+    {
+        $column = str_replace('`', '', trim($column));
+        if ($column === '' || !preg_match('/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)?$/', $column)) {
             return null;
         }
+
+        $base      = preg_split('/\s+/', trim(str_replace('`', '', $this->_tableName)));
+        $baseTable = $base[0] ?? '';
+        $baseAlias = $base[1] ?? null;
+
+        if (!str_contains($column, '.')) {
+            return $baseTable !== '' ? [$baseTable, $column] : null;
+        }
+
+        [$qualifier, $col] = explode('.', $column, 2);
+        $prefix = $this->getPrefix();
+
+        if ($qualifier === $baseAlias || $qualifier === $baseTable || ($prefix !== '' && $prefix . $qualifier === $baseTable)) {
+            return $baseTable !== '' ? [$baseTable, $col] : null;
+        }
+
+        foreach ($this->_pendingJoins as [, $joinTable]) {
+            if (!is_string($joinTable)) {
+                continue;
+            }
+            $parts = preg_split('/\s+/', trim(str_replace('`', '', $joinTable)));
+            $jt    = $parts[0] ?? '';
+            $ja    = $parts[1] ?? null;
+            if ($qualifier === $ja || $qualifier === $jt || ($prefix !== '' && $prefix . $qualifier === $jt)) {
+                return [$jt, $col];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Kind of a column type:
+     *   'decimal' DECIMAL, NUMERIC, FIXED, DEC, FLOAT, DOUBLE, REAL
+     *   'int'     TINYINT … BIGINT
+     *   'other'   all other known types (strings, JSON, binary, ENUM/SET, date, INET4/INET6 …)
+     *   'unknown' column type could not be determined
+     */
+    protected function _columnKind(?array $meta): string
+    {
+        if ($meta === null || !isset($meta['type'])) {
+            return 'unknown';
+        }
+        $t = strtolower((string)$meta['type']);
+        if (in_array($t, ['decimal', 'numeric', 'fixed', 'dec', 'float', 'double', 'real'], true)) {
+            return 'decimal';
+        }
+        if (in_array($t, ['tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint'], true)) {
+            return 'int';
+        }
+        return 'other';
+    }
+
+    /**
+     * Prepares a value for its target column.
+     *
+     * Only strings are touched, and only for known DECIMAL/NUMERIC/FLOAT/DOUBLE/REAL
+     * columns (normalized) and integer columns (validated). String, binary, JSON, date,
+     * ENUM/SET, INET columns and columns of unknown type receive the value UNCHANGED.
+     *
+     * Validation independent of the SQL mode (1.5.0):
+     *   - integer columns accept only integers ("42", " -7 ", "00123"); everything else
+     *     ("19,90", "1.234", "", "abc", "12abc") throws an InvalidArgumentException
+     *   - decimal columns accept unambiguous decimals and numeric literals; everything else
+     *     ("1.4.0", "", "abc") throws an InvalidArgumentException
+     * so a non-strict MariaDB can never silently store 0 or a truncated value.
+     *
+     * Column types are read once per table and instance (DESCRIBE, cached).
+     *
+     * @param string      $column Column expression (col, alias.col)
+     * @param mixed       $value  Value
+     * @param string|null $table  Table incl. prefix (null = resolve from $column / base table)
+     * @param bool        $write  true for INSERT/UPDATE (decimal values are rounded to the column
+     *                            scale), false for comparisons (WHERE, OR WHERE, JOIN WHERE, IN,
+     *                            BETWEEN …): only the format is normalized, the value stays exact
+     */
+    protected function _prepareValueForColumn(string $column, mixed $value, ?string $table = null, bool $write = true): mixed
+    {
+        if (!is_string($value)) {
+            return $value;
+        }
+        // WHERE: an empty string stays a valid comparison value (as in 1.4.0)
+        if (!$write && trim($value) === '') {
+            return $value;
+        }
+
+        if ($table === null) {
+            $resolved = $this->_resolveColumnTable($column);
+            if ($resolved === null) {
+                return $value;
+            }
+            [$table, $column] = $resolved;
+        }
+
+        $meta = $this->_secureGetColumnMeta($column, $table);
+        $kind = $this->_columnKind($meta);
+
+        if ($kind === 'int') {
+            // integers only – independent of the SQL mode (non-strict would silently store 0 / truncated values)
+            if (preg_match('/^\s*[+-]?\d+\s*$/', $value)) {
+                return $value;
+            }
+            $this->reset(true);
+            throw $this->handleException(
+                new \InvalidArgumentException("Invalid integer value '{$value}' for column '{$column}'."),
+                "_prepareValueForColumn [column={$column}]"
+            );
+        }
+
+        if ($kind === 'decimal') {
+            $n = $this->_decimalParse($value);
+            if ($n !== null) {
+                // scale/round only when writing; comparisons keep the exact value
+                return $write ? $this->_applyDecimalScale($n, strtolower($meta['dbtype'] ?? $meta['type'])) : $n;
+            }
+            // valid numeric literals (e.g. "1e5", " 12.5") pass unchanged
+            if (is_numeric(trim($value))) {
+                return $value;
+            }
+            $this->reset(true);
+            throw $this->handleException(
+                new \InvalidArgumentException("Invalid decimal value '{$value}' for column '{$column}'."),
+                "_prepareValueForColumn [column={$column}]"
+            );
+        }
+
+        return $value;
     }
 
     /**
@@ -5799,7 +6040,8 @@ final class PDOdb
             $operator = $item['operator'] ?? '=';
             $cond     = $item['cond'] ?? 'AND';
 
-            $meta = $this->_secureGetColumnMeta($column, $table);
+            $resolved = $this->_resolveColumnTable((string)$column);
+            $meta = $resolved !== null ? $this->_secureGetColumnMeta($resolved[1], $resolved[0]) : null;
             $type = strtolower($meta['type'] ?? '');
             $allowed = true;
 
@@ -5807,13 +6049,13 @@ final class PDOdb
                 $tmp = (int) $value;
                 $allowed = (strlen((string)$tmp) === strlen((string)$value));
             }
-            elseif (in_array($type, ['float', 'double', 'decimal', 'real'], true)) {
-                $nv = $this->_normalizeDecimalStringSimple($value);
-                if (is_string($nv)) {
-                    $nv = $this->_applyDecimalScale($nv, strtolower($meta['dbtype'] ?? ($meta['definition'] ?? ($meta['type_length'] ?? $type))));
+            elseif ($this->_columnKind($meta) === 'decimal') {
+                $nv = is_string($value) ? $this->_decimalParse($value) : (is_numeric($value) ? $this->_scalarForBind($value) : null);
+                $allowed = $nv !== null && is_numeric($nv);
+                if ($allowed) {
+                    // comparison value: normalize the format only, never round to the column scale
+                    $value = $nv;
                 }
-                $allowed = is_numeric($nv);
-                $value = $nv;
             }
             elseif (isset($meta['enumValues']) && is_array($meta['enumValues'])) {
                 $allowed = in_array((string) $value, $meta['enumValues'], true);
@@ -5937,12 +6179,16 @@ final class PDOdb
      * - Special array values: ['[F]'=>..., '[I]'=>..., '[N]'=>...]
      * - Subquery objects with getSubQuery()
      *
-     * @param array $insertData Associative array of column => value
-     * @param string $context   Internal context like 'insert' or 'replace' for error messages
-     * @return array            Validated and potentially transformed values
-     * @throws \Exception|\Throwable       On invalid structure or unsafe values
+     * 1.5.0: strings are normalized only for known DECIMAL/NUMERIC/FLOAT/DOUBLE/REAL columns
+     * (without float conversion) and validated for integer columns. Other types and unknown columns: unchanged.
+     *
+     * @param array       $insertData Associative array of column => value
+     * @param string      $context    Internal context like 'insert' or 'replace' for error messages
+     * @param string|null $table      Target table incl. prefix (null = current base table)
+     * @return array                  Validated and potentially transformed values
+     * @throws \Exception|\Throwable  On invalid structure or unsafe values
      */
-    protected function _secureValidateInsertValues(array $insertData, string $context = 'insert'): array
+    protected function _secureValidateInsertValues(array $insertData, string $context = 'insert', ?string $table = null): array
     {
         $validated = [];
 
@@ -5992,19 +6238,8 @@ final class PDOdb
                 }
             }
 
-            // Normalize decimals
-            $meta   = $this->_secureGetColumnMeta($col);
-            $type   = strtolower($meta['type'] ?? '');
-            $dbType = strtolower($meta['dbtype'] ?? ($meta['definition'] ?? ($meta['type_length'] ?? $type)));
-
-            if (in_array($type, ['decimal', 'float', 'double', 'real'], true)) {
-                $val = $this->_normalizeDecimalStringSimple($val);
-                if (is_string($val)) {
-                    $val = $this->_applyDecimalScale($val, $dbType);
-                }
-            }
-
-            $validated[$col] = $val;
+            // 4) normalization/validation by column type
+            $validated[$col] = is_string($val) ? $this->_prepareValueForColumn((string)$col, $val, $table) : $val;
         }
 
         return $validated;
@@ -6498,7 +6733,7 @@ final class PDOdb
 
             $this->logNotice(
                 "Deprecated: \$pageLimit was set directly to $intValue on instance '{$this->defConnectionName}'. "
-                . "Use setPageLimit() instead. This compatibility layer will be removed in v1.5.x"
+                . "Use setPageLimit() instead. This compatibility layer will be removed in v2.0.0"
             );
 
             $this->_pageLimit[$this->defConnectionName] = $intValue;
@@ -6525,15 +6760,15 @@ final class PDOdb
     {
         switch ($name) {
             case 'count':
-                $this->logNotice("Deprecated: Accessing \$count directly on instance '{$this->defConnectionName}' is discouraged. Use getRowCount() instead. This will be removed in v1.5.x.");
+                $this->logNotice("Deprecated: Accessing \$count directly on instance '{$this->defConnectionName}' is discouraged. Use getRowCount() instead. This will be removed in v2.0.0.");
                 return $this->getRowCount();
 
             case 'totalCount':
-                $this->logNotice("Deprecated: Accessing \$totalCount directly on instance '{$this->defConnectionName}' is discouraged. Use getTotalCount() instead. This will be removed in v1.5.x.");
+                $this->logNotice("Deprecated: Accessing \$totalCount directly on instance '{$this->defConnectionName}' is discouraged. Use getTotalCount() instead. This will be removed in v2.0.0.");
                 return $this->getTotalCount();
 
             case 'totalPages':
-                $this->logNotice("Deprecated: Accessing \$totalPages directly on instance '{$this->defConnectionName}' is discouraged. Use getTotalPages() instead. This will be removed in v1.5.x.");
+                $this->logNotice("Deprecated: Accessing \$totalPages directly on instance '{$this->defConnectionName}' is discouraged. Use getTotalPages() instead. This will be removed in v2.0.0.");
                 return $this->getTotalPages();
 
             default:
@@ -6552,9 +6787,73 @@ final class PDOdb
     }
 
     /**
-     * Simple and safe decimal normalization for comma/dot formats.
-     * Examples: "12,34"->"12.34", "1.234,56"->"1234.56", "1,234.56"->"1234.56".
-     * Returns SQL-safe string with '.' or original value if unsure.
+     * Bind value for scalar PHP types (as in 1.4.0, but WITHOUT string normalization):
+     *   int   → string ("42")
+     *   float → shortest exact string without exponent ("0.1", "19.9", "0.00001")
+     *   bool  → "1" / "0" (1.4.0 bound false as "" in some paths → error for INT columns)
+     *   all other values (string, null) unchanged
+     */
+    protected function _scalarForBind(mixed $value): mixed
+    {
+        if (is_int($value)) {
+            return (string)$value;
+        }
+        if (is_float($value)) {
+            return is_finite($value) ? $this->_floatToString($value) : $value;
+        }
+        if (is_bool($value)) {
+            return $value ? '1' : '0';
+        }
+        return $value;
+    }
+
+    /**
+     * Shortest exact decimal representation of a float, without exponent:
+     *   19.9 → "19.9", 0.1 → "0.1", 1.0E-5 → "0.00001", 1.0E20 → "100000000000000000000"
+     * (1.4.0: sprintf('%.15F') → 19.9 became "19.899999999999999")
+     */
+    protected function _floatToString(float $f): string
+    {
+        if ($f == 0.0) {
+            return '0';
+        }
+        $repr = sprintf('%.17G', $f);
+        for ($p = 1; $p <= 17; $p++) {
+            $try = sprintf('%.' . $p . 'G', $f);
+            if ((float)$try === $f) {
+                $repr = $try;
+                break;
+            }
+        }
+        $sign = '';
+        if ($repr[0] === '-') {
+            $sign = '-';
+            $repr = substr($repr, 1);
+        }
+        if (preg_match('/^(\d+)(?:\.(\d+))?E([+-]\d+)$/', $repr, $m)) {
+            $digits = $m[1] . ($m[2] ?? '');
+            $point  = strlen($m[1]) + (int)$m[3];
+            if ($point <= 0) {
+                $repr = '0.' . str_repeat('0', -$point) . $digits;
+            } elseif ($point >= strlen($digits)) {
+                $repr = $digits . str_repeat('0', $point - strlen($digits));
+            } else {
+                $repr = substr($digits, 0, $point) . '.' . substr($digits, $point);
+            }
+        }
+        if (str_contains($repr, '.')) {
+            $repr = rtrim(rtrim($repr, '0'), '.');
+        }
+        $repr = ltrim($repr, '0');
+        if ($repr === '' || $repr[0] === '.') {
+            $repr = '0' . $repr;
+        }
+        return $sign . $repr;
+    }
+
+    /**
+     * @deprecated Since 1.5.0 – heuristic normalization of 1.4.0, no longer used internally.
+     *             Kept for compatibility; will be removed in v2.0.0. Use decimal() instead.
      */
     protected function _normalizeDecimalStringSimple(mixed $value): mixed
     {
@@ -6564,15 +6863,11 @@ final class PDOdb
             return $s === '' ? '0' : $s;
         }
         if (!is_string($value)) return $value;
-
         $s = trim($value);
         if ($s === '') return $value;
-
         $s = preg_replace('/[ \x{00A0}\x{202F}]+/u', '', $s);
-
         $hasComma = strpos($s, ',') !== false;
         $hasDot   = strpos($s, '.') !== false;
-
         if ($hasComma && !$hasDot) {
             $s = str_replace(',', '.', $s);
         } elseif ($hasComma && $hasDot) {
@@ -6582,25 +6877,291 @@ final class PDOdb
             } else {
                 $s = str_replace(',', '', $s);
             }
-        } else {
-            if (preg_match('/^\d{1,3}(\.\d{3})+$/', $s)) {
-                $s = str_replace('.', '', $s);
-            }
+        } elseif (preg_match('/^\d{1,3}(\.\d{3})+$/', $s)) {
+            $s = str_replace('.', '', $s);
         }
-
         if (!preg_match('/^-?\d+(\.\d+)?$/', $s)) return $value;
         return $s;
     }
+
     /**
-     * Format normalized decimal string to column scale (DECIMAL(p,s)) to avoid 1265.
+     * Parses a decimal number in German or English notation and returns the canonical
+     * SQL form ("-1234.56") – purely as a string, without float conversion.
+     * Returns null if the value is not an unambiguous decimal number.
+     *
+     * Rules for DECIMAL_AUTO (see README "Decimal normalization"):
+     *   - leading/trailing whitespace (incl. U+00A0, U+202F) is trimmed, a leading "+" removed
+     *   - spaces inside the number (" ", U+00A0, U+202F) are accepted ONLY as thousands
+     *     separators: first group 1–3 digits, then exact groups of three, one space type
+     *     per value, not combined with "." or "," thousands, never in the fractional part
+     *     "1 234,5" → "1234.5", "1 234 567" → "1234567", "12 34,5" / "1 2 3" / "1 234.567,8" → null
+     *   - digits only            → unchanged ("00123" stays "00123")
+     *   - one comma              → decimal comma   "19,90" → "19.90", "1,234" → "1.234"
+     *   - one dot                → decimal point   "19.90" → "19.90", "1.234" → "1.234"
+     *   - repeated separator     → thousands, only with exact groups of three
+     *                              "1.234.567" → "1234567", "1,234,567" → "1234567", "1.4.0" → null
+     *   - comma AND dot          → the last one is the decimal separator, the other must be
+     *                              a valid thousands separator
+     *                              "1.234,56" → "1234.56", "1,234.56" → "1234.56", "1.23,4" → null
+     *   - anything else (letters, exponent, empty, multiple signs) → null
+     * DECIMAL_DE / DECIMAL_EN: thousands and decimal separator are fixed (DE: "." / ",", EN: "," / ".").
+     */
+    public const DECIMAL_AUTO = 'auto';
+    public const DECIMAL_DE   = 'de';
+    public const DECIMAL_EN   = 'en';
+
+    protected function _decimalParse(string $value, string $format = self::DECIMAL_AUTO): ?string
+    {
+        $s = preg_replace('/^[\s\x{00A0}\x{202F}]+|[\s\x{00A0}\x{202F}]+$/u', '', $value);
+        if ($s === null || $s === '') {
+            return null;
+        }
+
+        $sign = '';
+        if ($s[0] === '-' || $s[0] === '+') {
+            $sign = $s[0] === '-' ? '-' : '';
+            $s = substr($s, 1);
+        }
+
+        // spaces inside the number: only as thousands separator with exact groups of three
+        if (preg_match_all('/[ \x{00A0}\x{202F}]/u', $s, $sp) > 0) {
+            if (count(array_unique($sp[0])) !== 1) {
+                return null;                                   // mixed space types
+            }
+            $ws = $sp[0][0];
+            if (preg_match_all('/[.,]/', $s, $pm) > 1) {
+                return null;                                   // combined with "." / "," thousands
+            }
+            $decSep = $pm[0][0] ?? null;
+            if ($decSep !== null
+                && (($format === self::DECIMAL_DE && $decSep !== ',') || ($format === self::DECIMAL_EN && $decSep !== '.'))) {
+                return null;                                   // the format's thousands separator mixed with spaces
+            }
+            $parts = $decSep !== null ? explode($decSep, $s, 2) : [$s];
+            $frac  = $parts[1] ?? null;
+            if ($frac !== null && !preg_match('/^\d+$/', $frac)) {
+                return null;                                   // spaces/letters in the fractional part
+            }
+            if (!preg_match('/^\d{1,3}(?:' . preg_quote($ws, '/') . '\d{3})+$/u', $parts[0])) {
+                return null;                                   // invalid grouping
+            }
+            return $sign . str_replace($ws, '', $parts[0]) . ($frac !== null ? '.' . $frac : '');
+        }
+        if ($s === '' || !preg_match('/^[0-9.,]+$/', $s) || !ctype_digit($s[0]) || !ctype_digit($s[strlen($s) - 1])) {
+            return null;
+        }
+
+        $commas = substr_count($s, ',');
+        $dots   = substr_count($s, '.');
+
+        if ($commas === 0 && $dots === 0) {
+            return $sign . $s;
+        }
+
+        // explicit format: thousands and decimal separator are fixed
+        if ($format === self::DECIMAL_DE || $format === self::DECIMAL_EN) {
+            [$th, $dec] = $format === self::DECIMAL_DE ? ['.', ','] : [',', '.'];
+            if (substr_count($s, $dec) > 1) {
+                return null;
+            }
+            $parts = explode($dec, $s);
+            $int   = $parts[0];
+            $frac  = $parts[1] ?? null;
+            if ($frac !== null && !ctype_digit($frac)) {
+                return null;
+            }
+            if (str_contains($int, $th)) {
+                if (!preg_match('/^\d{1,3}(' . preg_quote($th, '/') . '\d{3})+$/', $int)) {
+                    return null;
+                }
+                $int = str_replace($th, '', $int);
+            } elseif (!ctype_digit($int)) {
+                return null;
+            }
+            return $sign . $int . ($frac !== null ? '.' . $frac : '');
+        }
+
+        if ($commas > 0 && $dots > 0) {
+            $decSep = strrpos($s, ',') > strrpos($s, '.') ? ',' : '.';
+            $thSep  = $decSep === ',' ? '.' : ',';
+            if (substr_count($s, $decSep) !== 1) {
+                return null;
+            }
+            [$int, $frac] = explode($decSep, $s);
+            if (!preg_match('/^\d{1,3}(' . preg_quote($thSep, '/') . '\d{3})+$/', $int) || !ctype_digit($frac)) {
+                return null;
+            }
+            return $sign . str_replace($thSep, '', $int) . '.' . $frac;
+        }
+
+        $sep   = $commas > 0 ? ',' : '.';
+        $count = max($commas, $dots);
+
+        if ($count === 1) {
+            return $sign . str_replace($sep, '.', $s);
+        }
+
+        if (preg_match('/^\d{1,3}(' . preg_quote($sep, '/') . '\d{3})+$/', $s)) {
+            return $sign . str_replace($sep, '', $s);
+        }
+
+        return null;
+    }
+
+    /**
+     * Explicit decimal normalization (e.g. for rawQuery()).
+     *
+     *   $db->decimal('1.234,56')            → "1234.56"
+     *   $db->decimal('19,90')               → "19.90"
+     *   $db->decimal('1.234')               → "1.234"   (auto: a single dot is the decimal point)
+     *   $db->decimal('1.234', PDOdb::DECIMAL_DE) → "1234" (German: dot = thousands, comma = decimal)
+     *   $db->decimal('1,234', PDOdb::DECIMAL_EN) → "1234" (English: comma = thousands, dot = decimal)
+     *   $db->decimal(19.9)                  → "19.9"
+     *   $db->decimal(null)                  → null
+     *
+     * Formats: DECIMAL_AUTO (default, rules see _decimalParse()), DECIMAL_DE, DECIMAL_EN.
+     * Invalid or (in AUTO) ambiguous values throw an InvalidArgumentException.
+     *
+     * @throws \InvalidArgumentException|\Throwable
+     */
+    public function decimal(string|int|float|null $value, string $format = self::DECIMAL_AUTO): ?string
+    {
+        if (!in_array($format, [self::DECIMAL_AUTO, self::DECIMAL_DE, self::DECIMAL_EN], true)) {
+            throw $this->handleException(new \InvalidArgumentException("decimal(): unknown format '{$format}'."), 'decimal');
+        }
+        if ($value === null) {
+            return null;
+        }
+        if (is_int($value) || is_float($value)) {
+            if (is_float($value) && !is_finite($value)) {
+                throw $this->handleException(new \InvalidArgumentException('decimal(): value is not finite.'), 'decimal');
+            }
+            return (string)$this->_scalarForBind($value);
+        }
+
+        $n = $this->_decimalParse($value, $format);
+        if ($n === null) {
+            throw $this->handleException(
+                new \InvalidArgumentException("decimal(): '{$value}' is not a valid decimal number (format: {$format})."),
+                'decimal'
+            );
+        }
+        return $n;
+    }
+
+    /**
+     * Validates an IPv4 or IPv6 address (filter_var FILTER_VALIDATE_IP) and returns it
+     * UNCHANGED. Private, loopback and IPv4-mapped IPv6 addresses are allowed, CIDR is not.
+     *
+     *   $db->insert('servers', ['ipAddress' => $db->ip('178.248.243.197')]);
+     *
+     * @throws \InvalidArgumentException|\Throwable on an invalid address
+     */
+    public function ip(string $ip): string
+    {
+        if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            throw $this->handleException(
+                new \InvalidArgumentException("Invalid IP address: '{$ip}'"),
+                'ip'
+            );
+        }
+        return $ip;
+    }
+
+    /**
+     * Scales a canonical decimal string to the scale of a DECIMAL/NUMERIC column – exactly,
+     * as a string (round half away from zero, no float). Other types (FLOAT/DOUBLE/REAL)
+     * and types without scale: unchanged.
      */
     protected function _applyDecimalScale(string $normalized, string $dbType): string
     {
-        if (preg_match('/decimal\s*\(\s*\d+\s*,\s*(\d+)\s*\)/i', $dbType, $m)) {
-            $scale = (int)$m[1];
-            return number_format((float)$normalized, $scale, '.', '');
+        if (!preg_match('/^(?:decimal|numeric|fixed|dec)\s*\(\s*\d+\s*,\s*(\d+)\s*\)/i', $dbType, $m)
+            || !preg_match('/^(-?)(\d+)(?:\.(\d+))?$/', $normalized, $n)) {
+            return $normalized;
         }
-        return $normalized;
+
+        $scale = (int)$m[1];
+        $sign  = $n[1];
+        $int   = $n[2];
+        $frac  = $n[3] ?? '';
+
+        if (strlen($frac) <= $scale) {
+            $frac = str_pad($frac, $scale, '0');
+        } else {
+            $roundUp = (int)$frac[$scale] >= 5;
+            $digits  = $int . substr($frac, 0, $scale);
+            if ($roundUp) {
+                $i = strlen($digits) - 1;
+                while ($i >= 0) {
+                    if ($digits[$i] === '9') {
+                        $digits[$i] = '0';
+                        $i--;
+                        continue;
+                    }
+                    $digits[$i] = (string)((int)$digits[$i] + 1);
+                    break;
+                }
+                if ($i < 0) {
+                    $digits = '1' . $digits;
+                }
+            }
+            $int  = $scale > 0 ? substr($digits, 0, strlen($digits) - $scale) : $digits;
+            $frac = $scale > 0 ? substr($digits, -$scale) : '';
+        }
+
+        $out = $int . ($scale > 0 ? '.' . $frac : '');
+        if ($sign === '-' && trim(str_replace('.', '', $out), '0') !== '') {
+            $out = '-' . $out;
+        }
+        return $out;
+    }
+
+    // ==[ IP-WHERE ]==
+
+    /**
+     * WHERE condition for IPv4/IPv6 addresses (auto-detected).
+     * With IN/NOT IN an array of addresses is accepted.
+     *
+     *   $db->whereIP('ipAddress', '192.168.1.1');
+     *   $db->whereIP('ipAddress', ['10.0.0.1', '::1'], 'IN');
+     *
+     * @throws \InvalidArgumentException|\Throwable on an invalid address
+     */
+    public function whereIP(string $column, string|array $ip, string $operator = '='): self
+    {
+        return $this->secureWhere($column, $this->_validateIpValue($column, $ip, $operator), $operator, 'AND');
+    }
+
+    /**
+     * OR variant of whereIP().
+     *
+     * @throws \InvalidArgumentException|\Throwable on an invalid address
+     */
+    public function orWhereIP(string $column, string|array $ip, string $operator = '='): self
+    {
+        return $this->secureWhere($column, $this->_validateIpValue($column, $ip, $operator), $operator, 'OR');
+    }
+
+    protected function _validateIpValue(string $column, string|array $ip, string $operator): string|array
+    {
+        $op = strtoupper(trim($operator));
+        if (is_array($ip) !== in_array($op, ['IN', 'NOT IN'], true)) {
+            $this->reset(true);
+            throw $this->handleException(
+                new \InvalidArgumentException("whereIP(): arrays require IN/NOT IN, single addresses a comparison operator."),
+                "whereIP [column={$column}]"
+            );
+        }
+        foreach ((array)$ip as $v) {
+            if (!is_string($v) || filter_var($v, FILTER_VALIDATE_IP) === false) {
+                $this->reset(true);
+                throw $this->handleException(
+                    new \InvalidArgumentException("Invalid IP address for column '{$column}': " . var_export($v, true)),
+                    "whereIP [column={$column}]"
+                );
+            }
+        }
+        return $ip;
     }
 
 }
