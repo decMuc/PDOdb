@@ -8,7 +8,7 @@
  * @copyright Copyright (c) 2025 L. Fischer
  * @license   https://opensource.org/licenses/MIT MIT License
  * @link      https://github.com/decMuc/PDOdb
- * @version   1.5.0
+ * @version   1.5.1
  * @inspired-by https://github.com/ThingEngineer/PHP-MySQLi-Database-Class
  */
 
@@ -1373,13 +1373,9 @@ final class PDOdb
             return null;
         }
 
-        // Optional: Dummy-Eintrag entfernen, falls vorhanden
-        // 1.5.0: Parameter verschachtelter Subqueries sind bereits flache Werte (kein ['value' => …])
-        if (isset($this->_bindParams[0]) && is_array($this->_bindParams[0])
-            && array_key_exists('value', $this->_bindParams[0]) && $this->_bindParams[0]['value'] === null) {
-            array_shift($this->_bindParams);
-        }
-
+        // 1.5.1: the former "dummy entry" removal (a mysqli leftover) dropped a legitimate first
+        // NULL parameter. PDOdb never adds a dummy entry, so all parameters are passed on.
+        // Parameters of nested subqueries are already flat values (no ['value' => …]).
         $flatParams = [];
         foreach ($this->_bindParams as $param) {
             $flatParams[] = is_array($param) && array_key_exists('value', $param)
@@ -3837,39 +3833,172 @@ final class PDOdb
     // Raw
 
     /**
-     * Adds table prefix to certain SQL statements.
-     * Only applies to simple queries.
+     * Adds the table prefix to table references in raw SQL (1.5.1: tokenizer, formatting preserved).
      *
-     * @param string $query
-     * @return string
+     * The query is returned byte for byte except for the prefixed table names: line breaks,
+     * indentation, multiple spaces, string literals ('…', "…", escaped quotes), comments
+     * (-- …, # …, /* … *\/) and backtick identifiers stay untouched. Without a prefix the
+     * query is returned unchanged.
+     *
+     * A name is prefixed only directly after FROM, JOIN, INTO, UPDATE or DESCRIBE (whitespace
+     * and comments in between are allowed), and only if it is
+     *   - not inside a literal or comment,
+     *   - not qualified (db.table, `db`.`table`), not a system schema, not already prefixed,
+     *   - not DUAL / OUTFILE / DUMPFILE / a variable (INTO @x) / a number,
+     *   - not the UPDATE of "ON DUPLICATE KEY UPDATE" or "FOR UPDATE",
+     *   - not the FROM inside a function call such as EXTRACT(YEAR FROM d) or TRIM(x FROM y).
+     * Modifiers between keyword and table (LOW_PRIORITY, IGNORE, QUICK) are skipped.
+     * As before 1.5.1, only the first table after a keyword is prefixed ("FROM a, b": only a).
      */
     protected function rawAddPrefix(string $query): string
     {
-        $query = str_replace(PHP_EOL, '', $query);
-        $query = preg_replace('/\s+/', ' ', $query);
-        preg_match_all("/(from|into|update|join|describe)\s+[`']?([a-zA-Z0-9_-]+)[`']?/i", $query, $matches);
-
         $prefix = $this->getPrefix();
-        if (empty($matches[2]) || empty($prefix)) {
+        if ($prefix === '') {
             return $query;
         }
 
-        foreach ($matches[2] as $table) {
-            // Systemdatenbanken nie prefixen
-            if (in_array(strtolower($table), ['information_schema', 'performance_schema', 'mysql', 'sys'], true)) {
+        static $tableKeywords = ['FROM', 'JOIN', 'INTO', 'UPDATE', 'DESCRIBE'];
+        static $modifiers     = ['LOW_PRIORITY', 'IGNORE', 'QUICK', 'HIGH_PRIORITY', 'DELAYED'];
+        static $notTables     = ['DUAL', 'OUTFILE', 'DUMPFILE', 'SELECT', 'LATERAL'];
+        static $systemSchemas = ['information_schema', 'performance_schema', 'mysql', 'sys'];
+        // a "(" directly after one of these words opens a subquery/list, not a function call
+        static $nonFunctions  = ['IN', 'EXISTS', 'ANY', 'ALL', 'SOME', 'FROM', 'JOIN', 'AS', 'ON', 'VALUES', 'VALUE',
+                                 'INTO', 'WHERE', 'AND', 'OR', 'NOT', 'UNION', 'SELECT', 'LATERAL', 'USING', 'HAVING'];
+
+        $len    = strlen($query);
+        $out    = '';
+        $i      = 0;
+        $expect = false;   // the next identifier is a table reference
+        $prev   = '';      // last word outside literals/comments (upper case)
+        $parens = [];      // stack: true = function call
+
+        $isWordChar = static fn(string $c): bool => $c !== '' && (ctype_alnum($c) || $c === '_' || $c === '$' || ord($c) >= 0x80);
+        $shouldPrefix = static function (string $name) use ($prefix, $systemSchemas, $notTables): bool {
+            return $name !== ''
+                && !ctype_digit($name)
+                && !str_starts_with($name, $prefix)
+                && !in_array(strtolower($name), $systemSchemas, true)
+                && !in_array(strtoupper($name), $notTables, true);
+        };
+
+        while ($i < $len) {
+            $c = $query[$i];
+
+            // -- comment (MariaDB: "--" followed by whitespace/control char or end) and # comment
+            if ($c === '#' || ($c === '-' && ($query[$i + 1] ?? '') === '-'
+                    && ($i + 2 >= $len || ctype_space($query[$i + 2]) || ctype_cntrl($query[$i + 2])))) {
+                $end = strpos($query, "\n", $i);
+                $end = $end === false ? $len : $end;
+                $out .= substr($query, $i, $end - $i);
+                $i = $end;
                 continue;
             }
-
-            if (strpos($table, $prefix) !== 0) {
-                $query = preg_replace(
-                    "/(\b(from|into|update|join|describe)\s+)([`']?)$table([`']?)/i",
-                    "$1$3" . $prefix . "$table$4",
-                    $query
-                );
+            // /* … */ comment (incl. /*! … */, left untouched)
+            if ($c === '/' && ($query[$i + 1] ?? '') === '*') {
+                $end = strpos($query, '*/', $i + 2);
+                $end = $end === false ? $len : $end + 2;
+                $out .= substr($query, $i, $end - $i);
+                $i = $end;
+                continue;
             }
+            // string literal: backslash escapes and doubled quotes
+            if ($c === "'" || $c === '"') {
+                $j = $i + 1;
+                while ($j < $len) {
+                    if ($query[$j] === '\\') {
+                        $j += 2;
+                        continue;
+                    }
+                    if ($query[$j] === $c) {
+                        if (($query[$j + 1] ?? '') === $c) {
+                            $j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    $j++;
+                }
+                $j = min($j + 1, $len);
+                $out .= substr($query, $i, $j - $i);
+                $i = $j;
+                $expect = false;
+                $prev = '';
+                continue;
+            }
+            // backtick identifier (`` = escaped backtick)
+            if ($c === '`') {
+                $j = $i + 1;
+                while ($j < $len) {
+                    if ($query[$j] === '`') {
+                        if (($query[$j + 1] ?? '') === '`') {
+                            $j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    $j++;
+                }
+                $inner     = substr($query, $i + 1, $j - $i - 1);
+                $j         = min($j + 1, $len);
+                $qualified = ($query[$j] ?? '') === '.';
+                if ($expect && !$qualified && !str_contains($inner, '`') && $shouldPrefix($inner)) {
+                    $out .= '`' . $prefix . $inner . '`';
+                } else {
+                    $out .= substr($query, $i, $j - $i);
+                }
+                $i = $j;
+                $expect = false;
+                $prev = '';
+                continue;
+            }
+            if (ctype_space($c)) {
+                $out .= $c;
+                $i++;
+                continue;
+            }
+            // word
+            if ($isWordChar($c)) {
+                $j = $i;
+                while ($j < $len && $isWordChar($query[$j])) {
+                    $j++;
+                }
+                $word      = substr($query, $i, $j - $i);
+                $upper     = strtoupper($word);
+                $qualified = ($query[$j] ?? '') === '.';
+
+                if ($expect && in_array($upper, $modifiers, true)) {
+                    $out .= $word;                                   // keep expecting the table
+                } elseif ($expect) {
+                    $out .= (!$qualified && $shouldPrefix($word)) ? $prefix . $word : $word;
+                    $expect = false;
+                } else {
+                    $out .= $word;
+                    if (!$qualified && in_array($upper, $tableKeywords, true)) {
+                        $inFunction = $parens !== [] && end($parens) === true;
+                        $expect = match ($upper) {
+                            'FROM'   => !$inFunction,
+                            'UPDATE' => !in_array($prev, ['KEY', 'FOR'], true),
+                            default  => true,
+                        };
+                    }
+                }
+                $prev = $upper;
+                $i = $j;
+                continue;
+            }
+            if ($c === '(') {
+                $parens[] = $i > 0 && $isWordChar($query[$i - 1]) && !in_array($prev, $nonFunctions, true);
+            } elseif ($c === ')') {
+                array_pop($parens);
+            }
+            // any other character ends a pending table reference (",", "(", "@", "." …)
+            $out .= $c;
+            $i++;
+            $expect = false;
+            $prev = $c === '.' ? $prev : '';
         }
 
-        return $query;
+        return $out;
     }
 
     /**
@@ -4092,7 +4221,8 @@ final class PDOdb
     {
         // 1.5.0: no decimal normalization at binding time. Strings stay unchanged;
         // column-type based normalization happens earlier (_prepareValueForColumn()).
-        if (is_array($value) && isset($value['value'], $value['type'])) {
+        // 1.5.1: array_key_exists – isset() is false for a NULL value
+        if (is_array($value) && array_key_exists('value', $value) && isset($value['type'])) {
             $value['value'] = $this->_scalarForBind($value['value']);
             $this->_bindParams[] = $value;
             return;
@@ -4497,7 +4627,8 @@ final class PDOdb
             $stmt = $pdo->prepare($this->_query);
 
             foreach ($this->_bindParams as $idx => $value) {
-                if (is_array($value) && isset($value['value'], $value['type'])) {
+                // 1.5.1: array_key_exists – isset() is false for NULL and bound the whole array ("Array")
+                if (is_array($value) && array_key_exists('value', $value) && isset($value['type'])) {
                     $stmt->bindValue($idx + 1, $value['value'], $value['type']);
                 } else {
                     $stmt->bindValue($idx + 1, $value);

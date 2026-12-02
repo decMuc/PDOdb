@@ -118,6 +118,16 @@ $db->rawQuery("SELECT * FROM users WHERE id = :id AND role = :role", [
     'role' => 'admin',
 ]);
 
+// Raw SQL keeps its formatting – multi-line SQL and comments are fine (1.5.1).
+// With a prefix, only table references after FROM/JOIN/INTO/UPDATE/DESCRIBE are prefixed,
+// never literals, comments, qualified names (db.table) or already prefixed names.
+$db->rawQuery("
+    SELECT u.id, u.name   -- users with orders
+      FROM users u
+      JOIN orders o ON o.user_id = u.id
+     WHERE o.status = ?
+", ['shipped']);
+
 // Insert & get ID
 $id = $db->insert('users', [
     'name'  => 'Alice',
@@ -240,6 +250,24 @@ no CIDR) and work with VARCHAR/CHAR as well as MariaDB `INET4`/`INET6` columns.
 
 ---
 
+## Security heuristics for bound values (status 1.5.1)
+
+`where()`, `orWhere()` and `having()` check bound **values** with a keyword blacklist (`_secureLooksSuspicious()`:
+`'`, `"`, `\`, `;`, `--`, `/*`, ` or `, ` and `, `select `, `union ` …). The values are bound as parameters, so
+they cannot inject SQL – the check only decides whether a value is accepted:
+
+| Path | `PDOdb_HEURISTIC_WHERE_CHECK = true` (default) | `= false` |
+|---|---|---|
+| `where()` / `orWhere()`, string column | accepted (deferred check, column type is a string) | **rejected** |
+| `where()` on INT/DECIMAL/ENUM column | rejected if the value does not fit the type (correct) | **rejected** |
+| `whereLike()` / `where(…, 'LIKE')` | accepted | **rejected** |
+| `joinWhere()` | accepted (not checked) | accepted (not checked) |
+| `having()` | **always rejected** | **always rejected** |
+
+So `where('name', "O'Neil")` works with the default setting, but `having('name', "O'Neil")` and every `where()` with
+the constant set to `false` reject legitimate values. This is documented here and will be addressed in a later
+release; 1.5.1 does not change it.
+
 ## Error Handling
 
 PDOdb throws real exceptions – no more white screens, no more silent failures.
@@ -258,7 +286,11 @@ try {
 
 ## Roadmap
 
-**v1.5.0** *(current)*
+**v1.5.1** *(current)*
+- `onDuplicate()` binds `NULL` correctly (was stored as `"Array"`), a first `NULL` parameter in subqueries is kept
+- `rawQuery()` keeps the SQL byte for byte (line breaks, comments, literals); the prefix is added only to table references
+
+**v1.5.0**
 - Column-type aware decimal normalization (no more altered IP addresses or texts)
 - `decimal()` with explicit formats (`DECIMAL_AUTO`, `DECIMAL_DE`, `DECIMAL_EN`), `ip()`, `whereIP()`, `orWhereIP()`, `clearColumnCache()`
 - Numeric validation independent of the SQL mode, exact DECIMAL scaling without float conversion

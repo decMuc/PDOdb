@@ -1240,6 +1240,185 @@ if (!$setupError) {
         return ($readBack('cmpS', 'v_dec') === '1234.56' && $keys($r) === 'cmpS') ?: $readBack('cmpS', 'v_dec');
     });
 
+    // ============================================================
+    // == 1.5.1: NULL BINDING & rawAddPrefix() ==
+    // ============================================================
+
+    section('1.5.1 – NULL and falsy values in INSERT / UPDATE / ON DUPLICATE KEY UPDATE');
+
+    $N = DB_PREFIX . 'nulls';
+    $rawPdo->exec("DROP TABLE IF EXISTS `{$N}`");
+    $rawPdo->exec("CREATE TABLE `{$N}` (`id` INT PRIMARY KEY, `v_str` VARCHAR(40) NULL, `v_int` INT NULL, `v_bool` TINYINT(1) NULL, `v_dec` DECIMAL(10,2) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $db->clearColumnCache();
+    // read back through the independent PDO connection: [value, is_null]
+    $nRow = static function (int $id) use ($rawPdo, $N): array {
+        $st = $rawPdo->prepare("SELECT v_str, v_int, v_bool, v_dec FROM `{$N}` WHERE id = ?");
+        $st->execute([$id]);
+        return $st->fetch(\PDO::FETCH_ASSOC) ?: [];
+    };
+    $nCases = [
+        'null'    => [['v_str' => null, 'v_int' => null, 'v_bool' => null, 'v_dec' => null], ['v_str' => null, 'v_int' => null, 'v_bool' => null, 'v_dec' => null]],
+        'empty'   => [['v_str' => '', 'v_int' => 0, 'v_bool' => 0, 'v_dec' => 0], ['v_str' => '', 'v_int' => 0, 'v_bool' => 0, 'v_dec' => '0.00']],
+        'zero'    => [['v_str' => 0, 'v_int' => 0, 'v_bool' => 0, 'v_dec' => '0'], ['v_str' => '0', 'v_int' => 0, 'v_bool' => 0, 'v_dec' => '0.00']],
+        'false'   => [['v_str' => false, 'v_int' => false, 'v_bool' => false, 'v_dec' => false], ['v_str' => '0', 'v_int' => 0, 'v_bool' => 0, 'v_dec' => '0.00']],
+        'regular' => [['v_str' => 'O\'Neil; --', 'v_int' => 42, 'v_bool' => true, 'v_dec' => '19,90'], ['v_str' => 'O\'Neil; --', 'v_int' => 42, 'v_bool' => 1, 'v_dec' => '19.90']],
+    ];
+    $nSeed = ['v_str' => 'seed', 'v_int' => 7, 'v_bool' => 1, 'v_dec' => '7.77'];
+
+    test('INSERT: NULL, empty string, 0, false, regular values', function () use ($db, $nRow, $nCases) {
+        $id = 100;
+        foreach ($nCases as $name => [$in, $exp]) {
+            $db->insert('nulls', ['id' => ++$id] + $in);
+            if (($got = $nRow($id)) !== $exp) return "$name: " . json_encode($got);
+        }
+        return true;
+    });
+
+    test('UPDATE: NULL, empty string, 0, false, regular values', function () use ($db, $nRow, $nCases, $nSeed) {
+        $id = 200;
+        foreach ($nCases as $name => [$in, $exp]) {
+            $db->insert('nulls', ['id' => ++$id] + $nSeed);
+            $db->where('id', $id)->update('nulls', $in);
+            if (($got = $nRow($id)) !== $exp) return "$name: " . json_encode($got);
+        }
+        return true;
+    });
+
+    test('ON DUPLICATE KEY UPDATE (column list): NULL, empty string, 0, false, regular values', function () use ($db, $nRow, $nCases, $nSeed) {
+        $id = 300;
+        foreach ($nCases as $name => [$in, $exp]) {
+            $db->insert('nulls', ['id' => ++$id] + $nSeed);
+            $db->onDuplicate(['v_str', 'v_int', 'v_bool', 'v_dec'])->insert('nulls', ['id' => $id] + $in);
+            if (($got = $nRow($id)) !== $exp) return "$name: " . json_encode($got);
+        }
+        return true;
+    });
+
+    test('ON DUPLICATE KEY UPDATE (explicit values): NULL, empty string, 0, false, regular values', function () use ($db, $nRow, $nCases, $nSeed) {
+        $id = 400;
+        foreach ($nCases as $name => [$in, $exp]) {
+            $db->insert('nulls', ['id' => ++$id] + $nSeed);
+            $db->onDuplicate($in)->insert('nulls', ['id' => $id] + $nSeed);
+            if (($got = $nRow($id)) !== $exp) return "$name: " . json_encode($got);
+        }
+        return true;
+    });
+
+    test('ON DUPLICATE KEY UPDATE: new row (no conflict) stores NULL as NULL', function () use ($db, $nRow) {
+        $db->onDuplicate(['v_str', 'v_int'])->insert('nulls', ['id' => 500, 'v_str' => null, 'v_int' => null, 'v_bool' => false, 'v_dec' => null]);
+        return $nRow(500) === ['v_str' => null, 'v_int' => null, 'v_bool' => 0, 'v_dec' => null] ?: json_encode($nRow(500));
+    });
+
+    test('insertMulti / insertBulk / replace with NULL and falsy values', function () use ($db, $nRow) {
+        $db->insertMulti('nulls', [['id' => 601, 'v_str' => null, 'v_int' => 0], ['id' => 602, 'v_str' => '', 'v_int' => null]]);
+        $db->insertBulk('nulls', [['id' => 603, 'v_str' => null, 'v_bool' => false], ['id' => 604, 'v_str' => '0', 'v_bool' => null]]);
+        $db->replace('nulls', ['id' => 604, 'v_str' => null, 'v_bool' => false]);
+        $ok = $nRow(601)['v_str'] === null && $nRow(601)['v_int'] === 0 && $nRow(602)['v_str'] === '' && $nRow(602)['v_int'] === null
+            && $nRow(603)['v_str'] === null && $nRow(603)['v_bool'] === 0 && $nRow(604)['v_str'] === null && $nRow(604)['v_bool'] === 0;
+        return $ok ?: json_encode([$nRow(601), $nRow(602), $nRow(603), $nRow(604)]);
+    });
+
+    test('Subquery: a bound NULL as first parameter is not dropped', function () use ($db) {
+        $sub = $db->subQuery();
+        $sub->whereRaw('COALESCE(v_str, ?) = ?', [null, ''])->get('nulls', null, 'id');
+        $rows = $db->where('id', $sub, 'IN')->get('nulls', null, 'id');
+        $exp  = array_map('intval', array_column($db->rawQuery("SELECT id FROM " . DB_PREFIX . "nulls WHERE id IN (SELECT id FROM " . DB_PREFIX . "nulls WHERE COALESCE(v_str, NULL) = '')"), 'id'));
+        sort($exp);
+        $got = array_map('intval', array_column($rows, 'id'));
+        sort($got);
+        return ($exp !== [] && $got === $exp) ?: json_encode([$got, $exp]) . ' | ' . $db->getLastQuery();
+    });
+
+    section('1.5.1 – rawQuery(): formatting preserved, prefix only on table references');
+
+    $rp = (new \ReflectionClass($db))->getMethod('rawAddPrefix');
+    $rp->setAccessible(true);
+    $P = DB_PREFIX;
+    $pfx = static fn(string $sql) => $rp->invoke($db, $sql);
+
+    test('Line breaks, indentation and multiple spaces are kept; query executes', function () use ($db, $pfx, $P) {
+        $sql = "SELECT  id,\n        name\n  FROM users\n WHERE  active = ?\n\tORDER BY id";
+        $exp = "SELECT  id,\n        name\n  FROM {$P}users\n WHERE  active = ?\n\tORDER BY id";
+        if (($got = $pfx($sql)) !== $exp) return json_encode($got);
+        $rows = $db->rawQuery($sql, [1]);
+        return (is_array($rows) && count($rows) > 0 && $db->getLastQuery() === $exp) ?: $db->getLastQuery();
+    });
+
+    test('Line comments (--, #) do not swallow the rest of the query', function () use ($db, $pfx, $P) {
+        $sql = "SELECT id -- FROM orders\nFROM users # JOIN orders\nWHERE id > 0 /* FROM orders */ ORDER BY id";
+        $exp = "SELECT id -- FROM orders\nFROM {$P}users # JOIN orders\nWHERE id > 0 /* FROM orders */ ORDER BY id";
+        if (($got = $pfx($sql)) !== $exp) return json_encode($got);
+        $n = count($db->rawQuery($sql));
+        return $n === (int)$db->rawQueryValue("SELECT COUNT(*) FROM users LIMIT 1") ?: "rows=$n";
+    });
+
+    test('String literals incl. escaped quotes stay unchanged', function () use ($db, $pfx, $P) {
+        $sql = "SELECT 'from users  join x', 'it\\'s FROM users', 'a''b INTO users', \"FROM  users\", 'x\\\\' AS bs FROM users LIMIT 1";
+        $exp = "SELECT 'from users  join x', 'it\\'s FROM users', 'a''b INTO users', \"FROM  users\", 'x\\\\' AS bs FROM {$P}users LIMIT 1";
+        if (($got = $pfx($sql)) !== $exp) return json_encode($got);
+        $r = $db->rawQuery($sql)[0] ?? [];
+        return array_values($r) === ['from users  join x', "it's FROM users", "a'b INTO users", 'FROM  users', 'x\\'] ?: json_encode($r);
+    });
+
+    test('Backtick identifiers: table prefixed inside backticks, other identifiers untouched', function () use ($pfx, $P) {
+        $cases = [
+            "SELECT `from users` FROM `users`"                => "SELECT `from users` FROM `{$P}users`",
+            "SELECT * FROM `users` u JOIN `orders` o ON 1"     => "SELECT * FROM `{$P}users` u JOIN `{$P}orders` o ON 1",
+            "SELECT `a``b` FROM users"                        => "SELECT `a``b` FROM {$P}users",
+        ];
+        foreach ($cases as $in => $exp) {
+            if (($got = $pfx($in)) !== $exp) return json_encode([$in, $got]);
+        }
+        return true;
+    });
+
+    test('Table references: FROM, JOIN, INTO, UPDATE, DELETE, DESCRIBE, subqueries, comments between', function () use ($pfx, $P) {
+        $cases = [
+            "INSERT INTO users (name) VALUES ('x')"                        => "INSERT INTO {$P}users (name) VALUES ('x')",
+            "UPDATE users SET name = 'from orders' WHERE id = 1"           => "UPDATE {$P}users SET name = 'from orders' WHERE id = 1",
+            "DELETE FROM users WHERE id = 0"                               => "DELETE FROM {$P}users WHERE id = 0",
+            "DESCRIBE users"                                               => "DESCRIBE {$P}users",
+            "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders)" => "SELECT * FROM {$P}users WHERE id IN (SELECT user_id FROM {$P}orders)",
+            "SELECT * FROM\n  -- the table\n  users"                       => "SELECT * FROM\n  -- the table\n  {$P}users",
+            "SELECT * FROM /* t */ users LEFT JOIN orders o ON 1"          => "SELECT * FROM /* t */ {$P}users LEFT JOIN {$P}orders o ON 1",
+            "select * from users"                                          => "select * from {$P}users",
+        ];
+        foreach ($cases as $in => $exp) {
+            if (($got = $pfx($in)) !== $exp) return json_encode([$in, $got]);
+        }
+        return true;
+    });
+
+    test('No prefix for non-table positions and qualified/already prefixed names', function () use ($pfx, $P) {
+        $cases = [
+            "INSERT INTO users (id, name) VALUES (1, 'a') ON DUPLICATE KEY UPDATE name = VALUES(name)"
+                => "INSERT INTO {$P}users (id, name) VALUES (1, 'a') ON DUPLICATE KEY UPDATE name = VALUES(name)",
+            "SELECT id FROM users WHERE id = 1 FOR UPDATE SKIP LOCKED" => "SELECT id FROM {$P}users WHERE id = 1 FOR UPDATE SKIP LOCKED",
+            "SELECT EXTRACT(YEAR FROM created_at), TRIM(BOTH 'x' FROM name) FROM users"
+                => "SELECT EXTRACT(YEAR FROM created_at), TRIM(BOTH 'x' FROM name) FROM {$P}users",
+            "SELECT 1 FROM DUAL"                                      => "SELECT 1 FROM DUAL",
+            "SELECT id INTO @x FROM users LIMIT 1"                    => "SELECT id INTO @x FROM {$P}users LIMIT 1",
+            "SELECT * FROM {$P}users"                                 => "SELECT * FROM {$P}users",
+            "SELECT * FROM otherdb.users"                             => "SELECT * FROM otherdb.users",
+            "SELECT * FROM `otherdb`.`users`"                         => "SELECT * FROM `otherdb`.`users`",
+            "SELECT * FROM information_schema.tables"                 => "SELECT * FROM information_schema.tables",
+            "SELECT * FROM (SELECT id FROM users) AS t"               => "SELECT * FROM (SELECT id FROM {$P}users) AS t",
+            "UPDATE LOW_PRIORITY users SET a = 1"                     => "UPDATE LOW_PRIORITY {$P}users SET a = 1",
+        ];
+        foreach ($cases as $in => $exp) {
+            if (($got = $pfx($in)) !== $exp) return json_encode([$in, $got]);
+        }
+        return true;
+    });
+
+    test('Without a prefix the query is passed through byte for byte', function () {
+        $plain = new PDOdb(['host' => DB_HOST, 'username' => DB_USER, 'password' => DB_PASS, 'db' => DB_NAME, 'port' => DB_PORT, 'charset' => DB_CHARSET, 'instance' => 'noprefix151']);
+        $rp = (new \ReflectionClass($plain))->getMethod('rawAddPrefix');
+        $rp->setAccessible(true);
+        $sql = "SELECT 1 AS a\nFROM DUAL -- c\n";
+        return ($rp->invoke($plain, $sql) === $sql && (int)($plain->rawQuery($sql)[0]['a'] ?? 0) === 1) ?: 'changed';
+    });
+
     test('clearColumnCache() nach ALTER TABLE per rawQuery()', function () use ($db, $readBack) {
         $db->rawQuery("ALTER TABLE `" . DB_PREFIX . "types` ADD `v_alter` VARCHAR(40) NULL");
         $db->insert('types', ['k' => 'alter1', 'v_alter' => '1.234,56']);

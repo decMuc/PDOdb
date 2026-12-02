@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [1.5.1] – 2026-12-03
+
+Patch release: bug fixes only, no new features. Both bugs also exist in 1.4.0.
+
+### Fixed
+- **`NULL` in `ON DUPLICATE KEY UPDATE` was stored as the string `"Array"`.**
+  `$db->onDuplicate(['col'])->insert(…, ['col' => null])` bound the internal array `['value' => null, 'type' => …]`
+  instead of `NULL`: VARCHAR/TEXT columns silently received `"Array"`, numeric columns failed (strict mode) or
+  received `0` (non-strict). Cause: `isset($value['value'])` is `false` for `NULL` in `_bindParam()` and
+  `_buildInsert()`; now `array_key_exists()`. Affects the column list form and the explicit value form of `onDuplicate()`.
+- **A `NULL` as the first bound parameter of a subquery was dropped** (`getSubQuery()` removed it as a supposed
+  mysqli "dummy entry", which PDOdb never adds) → "Invalid parameter number". Now all parameters are passed on.
+- All other bind paths were reviewed for the same pattern (`_getBindValues()`, positional/named expansion,
+  `rawQuery()`): they already use `array_key_exists()` / `??` correctly.
+- **`rawQuery()` altered the SQL before executing it** (`rawAddPrefix()`): line breaks were removed without
+  replacement (`"SELECT a\nFROM t"` → `SELECT aFROM t`), a `-- comment` therefore commented out the rest of the query,
+  and all whitespace runs were collapsed – also inside string literals (`'a  b'` → `'a b'`). The prefix was also
+  inserted into literals and comments (`'from users'` → `'from tst_users'`), after `ON DUPLICATE KEY UPDATE`
+  (`UPDATE name` → `UPDATE tst_name`), after `FOR UPDATE`, inside `EXTRACT(YEAR FROM col)`, before `DUAL` and into
+  the database part of qualified names (`FROM db.users` → `FROM tst_db.users`).
+  `rawAddPrefix()` is now a small tokenizer: the query is returned **byte for byte** (line breaks, indentation,
+  multiple spaces, string literals incl. escaped quotes, `--`/`#`/`/* */` comments, backtick identifiers); only
+  table references directly after `FROM`, `JOIN`, `INTO`, `UPDATE`, `DESCRIBE` (comments/whitespace in between
+  allowed) are prefixed – not qualified, system-schema or already prefixed names. Without a prefix the query is
+  passed through unchanged. As before, only the first table after a keyword is prefixed (`FROM a, b`).
+
+### Tests
+- `examples/testrun.php`: new sections "1.5.1 – …" (14 tests): NULL, `''`, `0`, `false` and regular values through
+  INSERT, UPDATE, ON DUPLICATE KEY UPDATE (column list and explicit values), `insertMulti()`, `insertBulk()`,
+  `replace()`, verified through an independent PDO connection; NULL as first subquery parameter; `rawAddPrefix()`
+  with line breaks, comments, literals, escaped quotes, backticks, all table keywords and non-table positions.
+  131/131 on MariaDB 10.11.
+
+### Known issues (unchanged)
+- `having()` with an aggregate expression, see 1.5.0.
+- `having()` rejects bound values that look like SQL (`O'Neil`, `a -- b`, `x or y`), see README "Security heuristics".
+
 ## [1.5.0] – 2026-12-02
 
 Focus: automatic decimal normalization is now driven by the **actual column type**, and numeric
