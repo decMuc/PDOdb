@@ -25,3 +25,4 @@ coverage/
 /tests/_output/
 /tests/_cache/
 /tests/*.sqlite
+.phpunit.cache/

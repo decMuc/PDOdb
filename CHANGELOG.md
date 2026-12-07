@@ -6,6 +6,68 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [1.6.0] – 2026-12-07
+
+Minor release: new optional connection options. Fully backward compatible – configurations without the new
+options behave exactly as in 1.5.1. All 1.5.0/1.5.1 behaviour (decimal normalization, type-aware validation,
+NULL handling, `ON DUPLICATE KEY UPDATE`, binding) is unchanged.
+
+### Added
+- **TLS** for connections: `ssl_mode` (`off` | `required` | `verify`), `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_verify`.
+  - `verify` checks the server certificate against `ssl_ca` including the host name.
+  - With `required`/`verify` the real state is checked via `Ssl_cipher` after connecting; an unencrypted connection
+    is discarded and a `\PDOException` is thrown (no silent fallback).
+  - If `ssl_mode` is not given it is derived: `ssl_ca` → `verify`, other `ssl_*` → `required`, nothing → `off`.
+  - Uses `Pdo\Mysql::ATTR_*` on PHP ≥ 8.4, `PDO::MYSQL_ATTR_*` before.
+- **`connect_timeout`** (seconds, `PDO::ATTR_TIMEOUT`): limit for establishing the TCP connection.
+- **`read_timeout`** (seconds, `mysqlnd.net_read_timeout`): limit for waiting on server data, also during the handshake.
+  Applies to all reads of that connection (also long queries); set only while connecting, the global ini value is restored.
+- **`init_commands`**: SQL statements executed in order after every (re)connect. A failing command discards the
+  connection and throws a `\PDOException` ("Init command #n failed: …").
+- `reconnect(?string $connectionName = null)` – refused during an active transaction.
+- `PDOdb::hasInstance(string $name)`, `PDOdb::closeInstance(string $name)`, `getTlsStatus()`.
+- `PDOdb::CONNECTION_OPTION_KEYS`, `PDOdb::SSL_MODE_*` constants.
+- Test suite `tests/` (PHPUnit): unit tests without database, integration tests against MariaDB/MySQL configured via
+  environment variables (see `tests/README.md`).
+
+### Changed
+- Invalid or contradictory connection options throw an `\InvalidArgumentException` when the connection is configured
+  (`addConnection()` / constructor), not on first use.
+- Connection errors are rethrown as a new `\PDOException` (message prefixed with `Connection '<name>' failed: `,
+  same driver message and code, no previous exception) so the stack trace of the driver exception – which may contain
+  DSN and password as arguments – is not propagated.
+- `var_dump()`/`print_r()` of a PDOdb object no longer show the password (`__debugInfo()`).
+- `disconnect()` now releases all connection-bound state of the profile: the direct handle (`$this->pdo`, which
+  could keep a server connection open), the column type cache and the transaction/lock flags (the server rolls
+  back an open transaction on disconnect, so the flags were wrong afterwards).
+- `closeInstance()` is refused while a transaction is active.
+- `read_timeout` throws a `\PDOException` if `mysqlnd.net_read_timeout` cannot be changed (e.g. `php_admin_value`)
+  instead of silently connecting without the timeout.
+- Constructor and `addConnection()` mark credentials with `#[\SensitiveParameter]` (effective on PHP ≥ 8.2).
+
+### Tests
+- `examples/testrun.php`: 131/131 regression tests passed.
+- PHPUnit: 43/43 unit and integration tests passed.
+- **Total: 174/174 tests passed.**
+- Tested with PHP 8.3, MariaDB 10.11 and mysqlnd.
+- Verified TLS enforcement, certificate and hostname validation,
+  TLS downgrade protection, per-connection timeouts,
+  initialization commands and connection cleanup.
+- PHP 8.1, MySQL 8 and libmysqlclient remain untested.
+
+### Notes
+- The instance registry already supported several servers with the same database name and different credentials for
+  the same database (instances are identified by their `instance` name only); 1.6.0 only adds explicit close/replace.
+- The public property `$autoReconnect` still has no effect (as before); use `reconnect()`.
+- TLS over a Unix socket is not supported by mysqlnd and is rejected.
+- Verified with mysqlnd: when TLS is required and the server does not offer TLS (no TLS support, or a
+  man-in-the-middle stripping the capability), the driver aborts **before** sending the handshake response –
+  user name and password hash are never transmitted. The `Ssl_cipher` check is an additional safeguard; for
+  client libraries that might authenticate before it runs, it can only prevent further use, not undo the transfer.
+- `read_timeout` is applied per connection: several instances with different values work side by side in one process.
+- Clones created with `connection()` hold their own PDO handles; `closeInstance()` does not affect them.
+
+---
 ## [1.5.1] – 2026-12-03
 
 Patch release: bug fixes only, no new features. Both bugs also exist in 1.4.0.

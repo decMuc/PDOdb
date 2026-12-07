@@ -8,7 +8,7 @@
  * @copyright Copyright (c) 2025 L. Fischer
  * @license   https://opensource.org/licenses/MIT MIT License
  * @link      https://github.com/decMuc/PDOdb
- * @version   1.5.1
+ * @version   1.6.0
  * @inspired-by https://github.com/ThingEngineer/PHP-MySQLi-Database-Class
  */
 
@@ -35,6 +35,20 @@ if (!defined('PDOdb_HEURISTIC_WHERE_CHECK')) {
 }
 final class PDOdb
 {
+    /**
+     * 1.6.0: optional connection options in addition to host/username/password/db/port/socket/charset.
+     * See addConnection() for their meaning.
+     */
+    public const CONNECTION_OPTION_KEYS = [
+        'ssl_mode', 'ssl_ca', 'ssl_cert', 'ssl_key', 'ssl_verify',
+        'connect_timeout', 'read_timeout', 'init_commands',
+    ];
+
+    /** TLS modes (1.6.0) */
+    public const SSL_MODE_OFF      = 'off';
+    public const SSL_MODE_REQUIRED = 'required';
+    public const SSL_MODE_VERIFY   = 'verify';
+
 
 
     // ==[ 01. Connection Management ]==
@@ -138,9 +152,9 @@ final class PDOdb
      * @throws \Throwable
      */
     public function __construct(
-        $host = null,
+        #[\SensitiveParameter] $host = null,
         $username = null,
-        $password = null,
+        #[\SensitiveParameter] $password = null,
         $db = null,
         $port = 3306,
         $charset = 'utf8mb4',
@@ -148,9 +162,15 @@ final class PDOdb
         $instance = 'default'
     ) {
         $isSubQuery = false;
+        $extraConnectionOptions = [];
 
         if (is_array($host)) {
+            // 1.6.0: optional connection options (TLS, timeouts, init commands) are passed to addConnection()
+            $extraConnectionOptions = array_intersect_key($host, array_flip(self::CONNECTION_OPTION_KEYS));
             foreach ($host as $key => $val) {
+                if (array_key_exists($key, $extraConnectionOptions)) {
+                    continue;
+                }
                 $$key = $val;
             }
         }
@@ -180,7 +200,7 @@ final class PDOdb
             'port'     => $port,
             'socket'   => $socket,
             'charset'  => $charset
-        ]);
+        ] + $extraConnectionOptions);
 
         // Erst danach wird geprüft, ob es sich um eine Subquery handelt aus $$key = $val; wenn host Alias oder leer ist
         if ($isSubQuery) {
@@ -216,25 +236,170 @@ final class PDOdb
      * - socket (string|null)
      * - charset (string|null, default: 'utf8mb4')
      *
+     * Optional since 1.6.0 – all default to "not set", existing configurations behave exactly as before:
+     * - ssl_mode (string|null)  'off' | 'required' | 'verify'
+     *       off       no TLS requirement (default when no ssl_* option is set)
+     *       required  the connection MUST be encrypted; the server certificate is NOT verified
+     *                 (protects against eavesdropping, not against an active man-in-the-middle)
+     *       verify    the connection MUST be encrypted and the server certificate is verified against
+     *                 ssl_ca including the host name (CN/SAN must match 'host')
+     *       null      derived: ssl_ca set (and ssl_verify !== false) → verify; other ssl_* set → required; else off
+     *   With required/verify the real state is checked after connecting (Ssl_cipher). An unencrypted
+     *   connection is discarded and a \PDOException is thrown – there is never a silent fallback.
+     *   TLS over a Unix socket is not supported by mysqlnd; socket + required/verify is rejected.
+     * - ssl_ca (string|null)    path to the CA certificate (PEM); required for 'verify'
+     * - ssl_cert (string|null)  path to the client certificate (PEM), only together with ssl_key
+     * - ssl_key (string|null)   path to the client private key (PEM), only together with ssl_cert
+     * - ssl_verify (bool|null)  explicit server certificate verification; must not contradict ssl_mode
+     * - connect_timeout (int|null) seconds for establishing the TCP connection (PDO::ATTR_TIMEOUT).
+     *       Does NOT limit the handshake with a server that accepts TCP but does not answer – see read_timeout.
+     * - read_timeout (int|null) seconds the client waits for data from the server (mysqlnd.net_read_timeout).
+     *       Applies to the handshake AND to every later read on this connection, i.e. also to long-running
+     *       queries. It is not a query time limit – use init_commands with max_statement_time (MariaDB) or
+     *       max_execution_time (MySQL, SELECT only) for that.
+     * - init_commands (string|string[]) SQL statements executed in order right after every (re)connect,
+     *       e.g. "SET SESSION time_zone = '+00:00'". Must come from trusted application configuration.
+     *       If one fails, the connection is discarded and a \PDOException is thrown.
+     *
+     * Invalid or contradictory options throw an \InvalidArgumentException immediately.
+     * Messages never contain passwords or key material.
+     *
      * @param string $name Unique connection profile name (e.g. 'default', 'readonly')
      * @param array $params Associative array of connection parameters
      * @return self
+     * @throws \Throwable
      */
-    public function addConnection(string $name, array $params): self
+    public function addConnection(string $name, #[\SensitiveParameter] array $params): self
     {
         $defaults = [
-            'host'     => null,
-            'username' => null,
-            'password' => null,
-            'db'       => null,
-            'port'     => null,
-            'socket'   => null,
-            'charset'  => 'utf8mb4',
+            'host'            => null,
+            'username'        => null,
+            'password'        => null,
+            'db'              => null,
+            'port'            => null,
+            'socket'          => null,
+            'charset'         => 'utf8mb4',
+            'ssl_mode'        => null,
+            'ssl_ca'          => null,
+            'ssl_cert'        => null,
+            'ssl_key'         => null,
+            'ssl_verify'      => null,
+            'connect_timeout' => null,
+            'read_timeout'    => null,
+            'init_commands'   => [],
         ];
 
-        $this->connectionsSettings[$name] = array_merge($defaults, $params);
+        $this->connectionsSettings[$name] = $this->normalizeConnectionConfig($name, array_merge($defaults, $params));
 
         return $this;
+    }
+
+    /**
+     * Validates and normalizes the optional 1.6.0 connection options.
+     * Throws early on invalid or contradictory values; messages name the option, never a secret value.
+     *
+     * @throws \Throwable
+     */
+    protected function normalizeConnectionConfig(string $name, #[\SensitiveParameter] array $cfg): array
+    {
+        $fail = function (string $msg) use ($name): never {
+            throw $this->handleException(
+                new \InvalidArgumentException("Connection '{$name}': {$msg}"),
+                'addConnection'
+            );
+        };
+
+        foreach (['ssl_ca', 'ssl_cert', 'ssl_key'] as $key) {
+            if ($cfg[$key] === '') {
+                $cfg[$key] = null;
+            }
+            if ($cfg[$key] !== null) {
+                if (!is_string($cfg[$key])) {
+                    $fail("{$key} must be a file path (string).");
+                }
+                if (!is_file($cfg[$key]) || !is_readable($cfg[$key])) {
+                    $fail("{$key} file does not exist or is not readable.");
+                }
+            }
+        }
+
+        if (($cfg['ssl_cert'] === null) !== ($cfg['ssl_key'] === null)) {
+            $fail('ssl_cert and ssl_key must be set together.');
+        }
+
+        if ($cfg['ssl_verify'] !== null && !is_bool($cfg['ssl_verify'])) {
+            $fail('ssl_verify must be true, false or null.');
+        }
+
+        $mode = $cfg['ssl_mode'];
+        if ($mode === '') {
+            $mode = null;
+        }
+        if ($mode !== null) {
+            $mode = is_string($mode) ? strtolower(trim($mode)) : $mode;
+            if (!in_array($mode, [self::SSL_MODE_OFF, self::SSL_MODE_REQUIRED, self::SSL_MODE_VERIFY], true)) {
+                $fail("ssl_mode must be 'off', 'required' or 'verify'.");
+            }
+        } elseif ($cfg['ssl_ca'] !== null && $cfg['ssl_verify'] !== false) {
+            $mode = self::SSL_MODE_VERIFY;
+        } elseif ($cfg['ssl_ca'] !== null || $cfg['ssl_cert'] !== null || $cfg['ssl_verify'] !== null) {
+            $mode = self::SSL_MODE_REQUIRED;
+        } else {
+            $mode = self::SSL_MODE_OFF;
+        }
+
+        $hasSslFiles = $cfg['ssl_ca'] !== null || $cfg['ssl_cert'] !== null;
+        if ($mode === self::SSL_MODE_OFF && ($hasSslFiles || $cfg['ssl_verify'] === true)) {
+            $fail("ssl_mode 'off' contradicts the given ssl_* options.");
+        }
+        if ($mode === self::SSL_MODE_REQUIRED && $cfg['ssl_verify'] === true) {
+            $fail("ssl_verify=true requires ssl_mode 'verify'.");
+        }
+        if ($mode === self::SSL_MODE_VERIFY) {
+            if ($cfg['ssl_ca'] === null) {
+                $fail("ssl_mode 'verify' requires ssl_ca.");
+            }
+            if ($cfg['ssl_verify'] === false) {
+                $fail("ssl_verify=false contradicts ssl_mode 'verify'.");
+            }
+        }
+        if ($mode !== self::SSL_MODE_OFF && !empty($cfg['socket'])) {
+            $fail("TLS over a Unix socket is not supported by pdo_mysql/mysqlnd; use host/port or ssl_mode 'off'.");
+        }
+        $cfg['ssl_mode']   = $mode;
+        $cfg['ssl_verify'] = $mode === self::SSL_MODE_VERIFY;
+
+        foreach (['connect_timeout', 'read_timeout'] as $key) {
+            if ($cfg[$key] === null || $cfg[$key] === '') {
+                $cfg[$key] = null;
+                continue;
+            }
+            if (!is_int($cfg[$key]) && !(is_string($cfg[$key]) && ctype_digit($cfg[$key]))) {
+                $fail("{$key} must be a whole number of seconds.");
+            }
+            $cfg[$key] = (int) $cfg[$key];
+            if ($cfg[$key] < 1) {
+                $fail("{$key} must be at least 1 second.");
+            }
+        }
+
+        $commands = $cfg['init_commands'];
+        if ($commands === null || $commands === '') {
+            $commands = [];
+        } elseif (is_string($commands)) {
+            $commands = [$commands];
+        }
+        if (!is_array($commands) || !array_is_list($commands)) {
+            $fail('init_commands must be a string or a list of strings.');
+        }
+        foreach ($commands as $i => $sql) {
+            if (!is_string($sql) || trim($sql) === '') {
+                $fail("init_commands[{$i}] must be a non-empty string.");
+            }
+        }
+        $cfg['init_commands'] = $commands;
+
+        return $cfg;
     }
 
     /**
@@ -266,15 +431,31 @@ final class PDOdb
      * This does not affect the stored connection configuration set via addConnection().
      * A subsequent call to connect() will re-establish the connection.
      *
+     * Since 1.6.0 all connection-bound state of this profile is released as well: the direct handle
+     * ($this->pdo), the column type cache, and the transaction/lock flags (the server rolls back an open
+     * transaction when the connection closes, so the flags would otherwise be wrong).
+     *
      * @param string $connectionName Name of the connection profile (default: 'default')
      * @return void
      */
     public function disconnect(string $connectionName = 'default'): void
     {
         if (isset($this->_pdo[$connectionName])) {
+            if ($this->pdo === $this->_pdo[$connectionName]) {
+                $this->pdo = null;
+            }
             $this->_pdo[$connectionName] = null;
             unset($this->_pdo[$connectionName]);
         }
+
+        $prefix = $connectionName . '|';
+        foreach (array_keys($this->_columnCache) as $k) {
+            if (str_starts_with((string) $k, $prefix)) {
+                unset($this->_columnCache[$k]);
+            }
+        }
+        $this->_transaction_in_progress[$connectionName] = false;
+        $this->_tableLocks[$connectionName] = [];
     }
 
     /**
@@ -289,6 +470,102 @@ final class PDOdb
         foreach (array_keys($this->_pdo) as $k) {
             $this->disconnect($k);
         }
+    }
+
+    /**
+     * Closes the PDO connection of a connection profile and opens it again (1.6.0).
+     * TLS check and init commands run again. Refused while a transaction is active on that
+     * profile, because the transaction would be lost silently.
+     *
+     * @param string|null $connectionName Profile name; null = active profile of this instance
+     * @throws \Throwable
+     */
+    public function reconnect(?string $connectionName = null): void
+    {
+        $connectionName ??= $this->defConnectionName;
+        if (!empty($this->_transaction_in_progress[$connectionName])) {
+            throw $this->handleException(
+                new \LogicException("Cannot reconnect '{$connectionName}' while a transaction is in progress."),
+                'reconnect'
+            );
+        }
+        $this->disconnect($connectionName);
+        $pdo = $this->connect($connectionName);
+        if ($connectionName === $this->defConnectionName) {
+            $this->pdo = $pdo;
+        }
+    }
+
+    /**
+     * Returns true if an instance with this name is registered (1.6.0).
+     */
+    public static function hasInstance(string $name): bool
+    {
+        return isset(self::$_instances[$name]);
+    }
+
+    /**
+     * Closes all connections of a registered instance and removes it from the registry,
+     * e.g. after its configuration changed (1.6.0). Returns false if no such instance exists.
+     * Refused while a transaction is active. Releases the PDO handles, the column type cache and the
+     * transaction/lock state of the instance. Objects that still hold a reference keep their configuration
+     * and reconnect lazily on next use. Clones created with connection() hold their own handles and are
+     * not affected – a server connection is only closed when no PHP object references it any more.
+     */
+    public static function closeInstance(string $name): bool
+    {
+        if (!isset(self::$_instances[$name])) {
+            return false;
+        }
+        $inst = self::$_instances[$name];
+        foreach ($inst->_transaction_in_progress as $conn => $active) {
+            if ($active && isset($inst->_pdo[$conn])) {
+                throw $inst->handleException(
+                    new \LogicException("Cannot close instance '{$name}' while a transaction is in progress on '{$conn}'."),
+                    'closeInstance'
+                );
+            }
+        }
+        $inst->disconnectAll();
+        unset(self::$_instances[$name]);
+        return true;
+    }
+
+    /**
+     * TLS state of the active connection; opens the connection if necessary (1.6.0).
+     *
+     * @return array{encrypted: bool, cipher: ?string, version: ?string, mode: string}
+     * @throws \Throwable
+     */
+    public function getTlsStatus(): array
+    {
+        $pdo  = $this->connect($this->defConnectionName);
+        $rows = $pdo->query("SHOW SESSION STATUS WHERE Variable_name IN ('Ssl_cipher', 'Ssl_version')")
+                    ->fetchAll(\PDO::FETCH_KEY_PAIR);
+        $cipher  = ($rows['Ssl_cipher'] ?? '') !== '' ? $rows['Ssl_cipher'] : null;
+        $version = ($rows['Ssl_version'] ?? '') !== '' ? $rows['Ssl_version'] : null;
+        return [
+            'encrypted' => $cipher !== null,
+            'cipher'    => $cipher,
+            'version'   => $version,
+            'mode'      => $this->connectionsSettings[$this->defConnectionName]['ssl_mode'] ?? self::SSL_MODE_OFF,
+        ];
+    }
+
+    /**
+     * var_dump()/print_r() output without credentials (1.6.0).
+     */
+    public function __debugInfo(): array
+    {
+        $out = get_object_vars($this);
+        foreach ($out['connectionsSettings'] as $name => $cfg) {
+            if (($cfg['password'] ?? null) !== null) {
+                $out['connectionsSettings'][$name]['password'] = '***';
+            }
+        }
+        $out['_pdo'] = array_keys($this->_pdo);
+        unset($out['pdo'], $out['pdoConnections']);
+        return $out;
     }
 
     /**
@@ -418,19 +695,162 @@ final class PDOdb
                 $dsn .= "charset={$cfg['charset']}";
             }
 
-            $this->_pdo[$connectionName] = new \PDO(
-                $dsn,
-                $cfg['username'] ?? null,
-                $cfg['password'] ?? null,
-                [
-                    \PDO::ATTR_ERRMODE            => \PDO::ERRMODE_EXCEPTION,
-                    \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
-                    \PDO::ATTR_EMULATE_PREPARES   => false, // <-- NEU
-                ]
-            );
+            $pdo = $this->openPdo($connectionName, $dsn, $cfg);
+
+            try {
+                $this->assertTlsState($pdo, $cfg);
+                $this->runInitCommands($pdo, $cfg);
+            } catch (\PDOException $e) {
+                $pdo = null; // never hand out a connection that is not fully initialized
+                throw $this->handleException(
+                    new \PDOException("Connection '{$connectionName}': " . $e->getMessage(), (int) $e->getCode()),
+                    'connect'
+                );
+            }
+
+            $this->_pdo[$connectionName] = $pdo;
         }
 
         return $this->_pdo[$connectionName];
+    }
+
+    /**
+     * Creates the PDO handle (1.6.0).
+     *
+     * A failed connection is rethrown as a fresh \PDOException with the same driver message and code,
+     * but without the original exception chain: its stack trace can contain the DSN and the password
+     * as call arguments when zend.exception_ignore_args is off.
+     *
+     * @throws \Throwable
+     */
+    protected function openPdo(string $connectionName, string $dsn, #[\SensitiveParameter] array $cfg): \PDO
+    {
+        $restoreReadTimeout = false;
+        if ($cfg['read_timeout'] !== null) {
+            // mysqlnd copies this value when the connection is created and keeps it for the connection's lifetime
+            $restoreReadTimeout = ini_get('mysqlnd.net_read_timeout');
+            if ($restoreReadTimeout === false
+                || ini_set('mysqlnd.net_read_timeout', (string) $cfg['read_timeout']) === false) {
+                // e.g. locked via php_admin_value – never pretend a timeout that is not applied
+                throw $this->handleException(
+                    new \PDOException("Connection '{$connectionName}': read_timeout cannot be applied (mysqlnd.net_read_timeout not changeable)."),
+                    'connect'
+                );
+            }
+        }
+
+        try {
+            return new \PDO(
+                $dsn,
+                $cfg['username'] ?? null,
+                $cfg['password'] ?? null,
+                $this->buildPdoOptions($cfg)
+            );
+        } catch (\PDOException $e) {
+            throw $this->handleException(
+                new \PDOException("Connection '{$connectionName}' failed: " . $e->getMessage(), (int) $e->getCode()),
+                'connect'
+            );
+        } finally {
+            if ($restoreReadTimeout !== false) {
+                ini_set('mysqlnd.net_read_timeout', $restoreReadTimeout);
+            }
+        }
+    }
+
+    /**
+     * Builds the PDO driver options for a normalized connection configuration (1.6.0).
+     */
+    protected function buildPdoOptions(#[\SensitiveParameter] array $cfg): array
+    {
+        $options = [
+            \PDO::ATTR_ERRMODE            => \PDO::ERRMODE_EXCEPTION,
+            \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
+            \PDO::ATTR_EMULATE_PREPARES   => false,
+        ];
+
+        if (($cfg['connect_timeout'] ?? null) !== null) {
+            $options[\PDO::ATTR_TIMEOUT] = $cfg['connect_timeout'];
+        }
+
+        $mode = $cfg['ssl_mode'] ?? self::SSL_MODE_OFF;
+        if ($mode === self::SSL_MODE_OFF) {
+            return $options;
+        }
+
+        if (($cfg['ssl_ca'] ?? null) !== null) {
+            $options[self::mysqlAttr('SSL_CA')] = $cfg['ssl_ca'];
+        } else {
+            // mysqlnd only requests TLS when a certificate/path option is present. For 'required' without
+            // a CA, a CA path is set and verification switched off below; the cipher check after connecting
+            // still guarantees that the connection is encrypted.
+            $options[self::mysqlAttr('SSL_CAPATH')] = self::defaultCaPath();
+        }
+        if (($cfg['ssl_cert'] ?? null) !== null) {
+            $options[self::mysqlAttr('SSL_CERT')] = $cfg['ssl_cert'];
+            $options[self::mysqlAttr('SSL_KEY')]  = $cfg['ssl_key'];
+        }
+        // mysqlnd verifies the server certificate (incl. host name) by default as soon as a CA is given.
+        // The flag is set explicitly in both directions so the behaviour never depends on driver defaults.
+        $options[self::mysqlAttr('SSL_VERIFY_SERVER_CERT')] = $mode === self::SSL_MODE_VERIFY;
+
+        return $options;
+    }
+
+    /**
+     * Resolves a pdo_mysql driver attribute: Pdo\Mysql::ATTR_* (PHP >= 8.4) or PDO::MYSQL_ATTR_* (older).
+     */
+    protected static function mysqlAttr(string $name): int
+    {
+        if (defined('Pdo\Mysql::ATTR_' . $name)) {
+            return constant('Pdo\Mysql::ATTR_' . $name);
+        }
+        if (defined('PDO::MYSQL_ATTR_' . $name)) {
+            return constant('PDO::MYSQL_ATTR_' . $name);
+        }
+        throw new \RuntimeException("pdo_mysql attribute {$name} is not available in this PHP build.");
+    }
+
+    protected static function defaultCaPath(): string
+    {
+        $dir = function_exists('openssl_get_cert_locations')
+            ? (string) (openssl_get_cert_locations()['default_cert_dir'] ?? '')
+            : '';
+        return $dir !== '' ? $dir : sys_get_temp_dir();
+    }
+
+    /**
+     * With ssl_mode required/verify: checks that the established connection is really encrypted (1.6.0).
+     *
+     * @throws \PDOException
+     */
+    protected function assertTlsState(\PDO $pdo, array $cfg): void
+    {
+        if (($cfg['ssl_mode'] ?? self::SSL_MODE_OFF) === self::SSL_MODE_OFF) {
+            return;
+        }
+        $row = $pdo->query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->fetch(\PDO::FETCH_NUM);
+        if (empty($row[1])) {
+            throw new \PDOException(
+                "TLS is required (ssl_mode '{$cfg['ssl_mode']}') but the connection is not encrypted; connection discarded."
+            );
+        }
+    }
+
+    /**
+     * Executes the configured init commands in order (1.6.0).
+     *
+     * @throws \PDOException
+     */
+    protected function runInitCommands(\PDO $pdo, array $cfg): void
+    {
+        foreach ($cfg['init_commands'] ?? [] as $i => $sql) {
+            try {
+                $pdo->exec($sql);
+            } catch (\PDOException $e) {
+                throw new \PDOException("Init command #{$i} failed: " . $e->getMessage(), (int) $e->getCode());
+            }
+        }
     }
 
     /**

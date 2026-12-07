@@ -268,6 +268,126 @@ So `where('name', "O'Neil")` works with the default setting, but `having('name',
 the constant set to `false` reject legitimate values. This is documented here and will be addressed in a later
 release; 1.5.1 does not change it.
 
+## Connection options: TLS, timeouts, init commands (1.6.0)
+
+All options are optional. A configuration without them behaves exactly as in 1.5.x.
+
+| Option | Type | Meaning |
+|---|---|---|
+| `ssl_mode` | `'off'` \| `'required'` \| `'verify'` \| `null` | TLS requirement (see below). `null` = derived from the other `ssl_*` options |
+| `ssl_ca` | path | CA certificate (PEM). Required for `verify` |
+| `ssl_cert`, `ssl_key` | path | client certificate and private key (PEM), only together |
+| `ssl_verify` | `bool` \| `null` | explicit server certificate verification; must match `ssl_mode` |
+| `connect_timeout` | int (s) | time limit for the TCP connection (`PDO::ATTR_TIMEOUT`) |
+| `read_timeout` | int (s) | time the client waits for data from the server (`mysqlnd.net_read_timeout`) |
+| `init_commands` | string \| string[] | SQL executed in order after every (re)connect |
+
+### TLS modes
+
+| Mode | Encrypted | Server certificate + host name checked | Typical use |
+|---|---|---|---|
+| `off` | not required | – | local socket, trusted local network |
+| `required` | **yes, enforced** | no | private network without own CA (protects against eavesdropping, **not** against an active man-in-the-middle) |
+| `verify` | **yes, enforced** | **yes** (CN/SAN must match `host`) | any connection over a network you do not fully control |
+
+With `required` and `verify` PDOdb checks `Ssl_cipher` right after connecting. If the connection is not encrypted it is
+discarded and a `\PDOException` is thrown – there is **no silent fallback** to plaintext. Contradictory options
+(`ssl_mode => 'off'` with `ssl_ca`, `verify` without `ssl_ca`, `ssl_cert` without `ssl_key`, unreadable files …) throw an
+`\InvalidArgumentException` when the connection is configured, not on first use.
+
+```php
+// Local database via Unix socket – unchanged
+$db = new PDOdb([
+    'socket'   => '/run/mysqld/mysqld.sock',
+    'username' => 'app',
+    'password' => $secret,
+    'db'       => 'shop',
+]);
+
+// Database on another server, TLS with certificate verification
+$db = new PDOdb([
+    'host'            => 'db1.internal.example',   // must match CN/SAN of the server certificate
+    'port'            => 3306,
+    'username'        => 'app',
+    'password'        => $secret,
+    'db'              => 'shop',
+    'instance'        => 'shop_db1',
+    'ssl_mode'        => 'verify',
+    'ssl_ca'          => '/etc/ssl/mariadb/ca.pem',
+    // optional client certificate (users created with REQUIRE X509):
+    // 'ssl_cert'     => '/etc/ssl/mariadb/client.pem',
+    // 'ssl_key'      => '/etc/ssl/mariadb/client.key',
+    'connect_timeout' => 3,
+    'read_timeout'    => 60,
+    'init_commands'   => [
+        "SET SESSION time_zone = '+00:00'",
+        "SET SESSION max_statement_time = 30",      // MariaDB; MySQL: max_execution_time (ms, SELECT only)
+        "SET SESSION innodb_lock_wait_timeout = 10",
+    ],
+]);
+
+$db->getTlsStatus();
+// → ['encrypted' => true, 'cipher' => 'TLS_AES_256_GCM_SHA384', 'version' => 'TLSv1.3', 'mode' => 'verify']
+```
+
+### Four different time limits – what PDOdb can and cannot do
+
+| Limit | How | Notes |
+|---|---|---|
+| **Connection** (TCP) | `connect_timeout` → `PDO::ATTR_TIMEOUT` | Covers an unreachable host (packets dropped). Does **not** cover a server that accepts the TCP connection but never answers the MySQL handshake. |
+| **Network read** | `read_timeout` → `mysqlnd.net_read_timeout` | Covers a silent server during the handshake. mysqlnd copies the value when the connection is created and applies it to **every** later read on that connection – a query that runs longer than `read_timeout` is aborted on the client side with "MySQL server has gone away" (the server may keep running it). PDOdb sets the ini value only while connecting and restores it afterwards. |
+| **SQL execution time** | `init_commands`: `max_statement_time` (MariaDB, seconds, all statements) / `max_execution_time` (MySQL, milliseconds, SELECT only) | Enforced by the server. PDOdb sets nothing by default. |
+| **Lock wait** | `init_commands`: `innodb_lock_wait_timeout` (seconds) | Enforced by the server. |
+
+Driver notes (pdo_mysql with mysqlnd, the default in PHP ≥ 8.0):
+
+- mysqlnd only requests TLS when a certificate option is present. For `required` without `ssl_ca` PDOdb passes the
+  OpenSSL default CA directory and switches verification off; the cipher check guarantees encryption.
+- With `ssl_ca` set, mysqlnd verifies the certificate **and** the host name by default. PDOdb sets
+  `MYSQL_ATTR_SSL_VERIFY_SERVER_CERT` explicitly in both directions so behaviour never depends on driver defaults.
+- `MYSQL_ATTR_SSL_VERIFY_SERVER_CERT` alone does **not** enable TLS – the connection would silently be plaintext.
+  This is one reason for the `Ssl_cipher` check.
+- TLS over a Unix socket is not supported by mysqlnd; `socket` together with `required`/`verify` is rejected.
+- PHP ≥ 8.4: the new `Pdo\Mysql::ATTR_*` constants are used when available (the `PDO::MYSQL_ATTR_*` aliases are
+  deprecated as of PHP 8.5).
+- libmysqlclient builds of pdo_mysql are not tested; the cipher check still prevents plaintext connections.
+
+### Several connections and servers
+
+Instances are identified only by their `instance` name. The same database name on different servers, or the same
+database with different credentials, simply needs different instance names:
+
+```php
+$a = new PDOdb([... 'host' => '10.0.0.11', 'db' => 'shop', 'instance' => 'shop_dc']);
+$b = new PDOdb([... 'host' => '10.0.1.20', 'db' => 'shop', 'instance' => 'shop_office']);
+
+PDOdb::getInstance('shop_office');   // → $b
+PDOdb::hasInstance('shop_dc');       // → true
+PDOdb::closeInstance('shop_dc');     // closes all connections and removes the instance from the registry
+$b->reconnect();                     // new server connection; TLS check and init commands run again
+```
+
+`reconnect()` and `closeInstance()` are refused while a transaction is active. `disconnect()`, `reconnect()` and
+`closeInstance()` release all connection-bound state (PDO handles, column type cache, transaction/lock flags), so the
+server connection is really closed. Clones created with `connection()` hold their own handles and are not affected.
+Registering a new instance under an existing name replaces the registry entry; the old object keeps its own configuration.
+
+`read_timeout` is bound to the individual connection: instances with different values work side by side in one
+process. If `mysqlnd.net_read_timeout` cannot be changed (e.g. locked with `php_admin_value`), connecting with
+`read_timeout` fails with a `\PDOException` instead of silently running without the timeout.
+
+**Are credentials ever sent unencrypted when TLS is required?** Not with mysqlnd (verified with a fake server that
+offers no TLS): the driver aborts before sending the handshake response, so neither user name nor password hash leave
+the client. The `Ssl_cipher` check after connecting is an additional safeguard – with other client libraries it can
+only prevent the connection from being used, not undo a transfer that already happened.
+
+### Credentials
+
+Passwords never appear in PDOdb exception messages or in `var_dump()`/`print_r()` output (`__debugInfo()` masks
+them). Connection errors are rethrown as a new `\PDOException` with the driver's message and code but without the
+original exception chain, whose stack trace could contain the DSN and the password as arguments. The constructor,
+`addConnection()` and the internal connection methods mark their parameters with `#[\SensitiveParameter]` (PHP ≥ 8.2).
+
 ## Error Handling
 
 PDOdb throws real exceptions – no more white screens, no more silent failures.
@@ -286,7 +406,12 @@ try {
 
 ## Roadmap
 
-**v1.5.1** *(current)*
+**v1.6.0** *(current)*
+- Connection options: TLS (`ssl_mode` off/required/verify, CA, client certificate) without silent plaintext fallback,
+  `connect_timeout`, `read_timeout`, `init_commands`
+- `reconnect()`, `hasInstance()`, `closeInstance()`, `getTlsStatus()`; credentials masked in debug output
+
+**v1.5.1**
 - `onDuplicate()` binds `NULL` correctly (was stored as `"Array"`), a first `NULL` parameter in subqueries is kept
 - `rawQuery()` keeps the SQL byte for byte (line breaks, comments, literals); the prefix is added only to table references
 
