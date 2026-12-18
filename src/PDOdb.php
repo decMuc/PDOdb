@@ -2404,6 +2404,103 @@ final class PDOdb
         return $this->secureWhere($column, $value, 'SOUNDS LIKE', 'AND');
     }
 
+    /**
+     * Adds an AND WHERE EXISTS condition to the query.
+     *
+     * Uses MySQL's EXISTS operator, which checks the result of a subquery.
+     *
+     * Example:
+     *   $sub = $db->subQuery();
+     *   $db->whereExists($sub);
+     *
+     * @param self subQuery Subquery to compare.
+     *
+     * @return self Fluent interface for chaining.
+     * @throws \Throwable
+     */
+    public function whereExists(self $subQuery): self
+    {
+        return $this->handleExistsOperator($subQuery, 'EXISTS', 'AND');
+    }
+
+    /**
+     * Adds an AND WHERE NOT EXISTS condition to the query.
+     *
+     * Uses MySQL's EXISTS operator, which checks the result of a subquery.
+     *
+     * Example:
+     *   $sub = $db->subQuery();
+     *   $db->whereExists($sub);
+     *
+     * @param self subQuery Subquery to compare.
+     *
+     * @return self Fluent interface for chaining.
+     * @throws \Throwable
+     */
+    public function whereNotExists(self $subQuery): self
+    {
+        return $this->handleExistsOperator($subQuery, 'NOT EXISTS', 'AND');
+    }
+
+    /**
+     * Adds an OR WHERE EXISTS condition to the query.
+     *
+     * Uses MySQL's EXISTS operator, which checks the result of a subquery.
+     *
+     * Example:
+     *   $sub = $db->subQuery();
+     *   $db->orWhereExists($sub);
+     *
+     * @param self subQuery Subquery to compare.
+     *
+     * @return self Fluent interface for chaining.
+     * @throws \Throwable
+     */
+    public function orWhereExists(self $subQuery): self
+    {
+        return $this->handleExistsOperator($subQuery, 'EXISTS', 'OR');
+    }
+
+    /**
+     * Adds an OR WHERE NOT EXISTS condition to the query.
+     *
+     * Uses MySQL's EXISTS operator, which checks the result of a subquery.
+     *
+     * Example:
+     *   $sub = $db->subQuery();
+     *   $db->orWhereNotExists($sub);
+     *
+     * @param self subQuery Subquery to compare.
+     *
+     * @return self Fluent interface for chaining.
+     * @throws \Throwable
+     */
+    public function orWhereNotExists(self $subQuery): self
+    {
+        return $this->handleExistsOperator($subQuery, 'NOT EXISTS', 'OR');
+    }
+
+    /**
+     * Handle the exists operator for query preparation.
+     *
+     * @param self subQuery Subquery to compare.
+     * @param string $operator Comparison operator
+     * @param string $condition The query condition
+     *
+     */
+    protected function _handleExistsOperator(self $subQuery, string $operator, string $condition): self
+    {
+        if (!$subQuery->isSubQuery()) {
+            throw $this->handleException(
+                    new \InvalidArgumentException("EXISTS requires valid subquery."),
+                        "_handleExistsOperator [operator={$operator}]"
+                );
+        }
+
+        $this->_where[] = [$condition, '[EXISTS]', $operator, $subQuery];
+
+        return $this;
+    }
 
     /**
      * Append raw SQL to WHERE with AND.
@@ -4740,8 +4837,25 @@ final class PDOdb
                 continue;
             }
 
-            $this->_query .= $this->_secureEscapeTableAndColumn($column);
             $comp = strtoupper(trim($comparison));
+
+            if (in_array($comp, ['EXISTS', 'NOT EXISTS'], true)) {
+                $sub = $value->getSubQuery();
+
+                if ($sub === null || trim($sub['query']) === '') {
+                    $this->reset(true);
+                    throw $this->handleException(
+                        new \InvalidArgumentException("EXISTS requires valid subquery."),
+                        '_buildCondition'
+                    );
+                }
+
+                $this->_query .= $comp . ' (' . $sub['query'] . ')';
+                $this->_bindParams = array_merge($this->_bindParams, $sub['params']);
+                continue;
+            }
+
+            $this->_query .= $this->_secureEscapeTableAndColumn($column);
 
             // 1.5.0: normalization/validation only for known numeric column types
             if ($operator === 'WHERE' && !is_object($value) && $value !== null
@@ -4816,21 +4930,6 @@ final class PDOdb
                 }
                 $this->_query .= " {$comp} ? AND ?";
                 $this->_bindParams($value);
-                continue;
-            }
-
-            // EXISTS / NOT EXISTS
-            if (in_array($comp, ['EXISTS', 'NOT EXISTS'], true)) {
-                if (!is_object($value) || !method_exists($value, 'getSubQuery')) {
-                    $this->reset(true);
-                    throw $this->handleException(
-                        new \InvalidArgumentException("EXISTS requires valid subquery."),
-                        '_buildCondition'
-                    );
-                }
-                $sub = $value->getSubQuery();
-                $this->_query .= " {$comp} (" . $sub['query'] . ")";
-                $this->_bindParams = array_merge($this->_bindParams, $sub['params']);
                 continue;
             }
 
